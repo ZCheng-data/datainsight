@@ -7,19 +7,18 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
-BASE = '0cdf34a2c22b55a32047ab1495b50c93d97f587c'
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = ('README.md', 'docs/counts.md', 'docs/failure.md', 'docs/guide.md')
-CHANGES = ['src/datainsight/' + n + '.py' for n in
-           ('feasibility', 'planning', 'analysis', 'explanation')] + [
-    'tests/' + n + '.py' for n in ('test_w2a', 'test_w2b1', 'test_w2b2', 'test_w3',
-                                  'run_b09_finalization_evidence', 'test_public_evidence')]
+MODULES = ('__init__', '__main__', 'analysis', 'call_budget', 'deepseek_call', 'diagnostics',
+           'explanation', 'feasibility', 'feasibility_rules', 'inspection', 'planning',
+           'planning_methods', 'profile', 'profile_templates')
+CASES = ('test_w2a', 'test_w2b1', 'test_w2b2', 'test_w3', 'run_b09_finalization_evidence',
+         'test_public_evidence', 'test_diagnostics')
 A1 = b"""1,11,3,pv,100
 1,11,3,buy,101
 1,11,3,buy,101
@@ -44,11 +43,7 @@ def put(path, data):
         stream.write(data if isinstance(data, bytes) else json.dumps(data, indent=2).encode())
 
 
-def git(*args):
-    return subprocess.check_output(['git', *args], cwd=ROOT)
-
-
-def assemble(batch):
+def assemble(batch, module='test_public_evidence'):
     from datainsight.feasibility import path_check
     out = ROOT / 'outputs' / batch
     tree = ROOT / 'outputs/_scratch' / batch
@@ -57,41 +52,20 @@ def assemble(batch):
             raise FileExistsError(dest)
     out.mkdir(parents=True)
     tree.mkdir(parents=True)
-    drafts = ROOT / 'docs/public-drafts'
-    if not drafts.exists():
-        # A standalone published tree has neither the drafts nor the old Git objects.
-        public = [".gitignore","configs/w1a-source.json","configs/w1b-read-contract-v1.json","configs/w2a-question-v1.json","install_w1b.py","src/datainsight/__init__.py","src/datainsight/__main__.py","src/datainsight/analysis.py","src/datainsight/call_budget.py","src/datainsight/deepseek_call.py","src/datainsight/explanation.py","src/datainsight/feasibility.py","src/datainsight/feasibility_rules.py","src/datainsight/inspection.py","src/datainsight/planning.py","src/datainsight/planning_methods.py","src/datainsight/profile.py","src/datainsight/profile_templates.py","supervise_w1b.py","tests/run_b09_finalization_evidence.py","tests/test_install_w1b.py","tests/test_w1a.py","tests/test_w1b.py","tests/test_w1b_boundaries.py","tests/test_w1b_evidence.py","tests/test_w1b_finalization.py","tests/test_w1b_profile.py","tests/test_w1b_runtime.py","tests/test_w2a.py","tests/test_w2b1.py","tests/test_w2b2.py","tests/test_w3.py","tests/w1b_reference.py","verify_record_w1b.py"]
-        for name in public + list(PAGES) + ['tests/test_public_evidence.py']:
-            put(tree / name, path_check(ROOT / name, ROOT).read_bytes())
-        return launch(tree, out, batch)
-    names = git('ls-tree', '-r', '--name-only', BASE).decode().splitlines()
-    old = [n for n in names if n == 'README.md' or n.startswith('docs/')]
-    review = (drafts / 'v1-a/review.md').read_text('utf8')
-    assert len(old) == 88 and Counter(old) == Counter(re.findall(r'^\|\x60([^\x60]+)\x60\|', review, re.M))
-    site = drafts / 'v1-b/site'
-    assert {x.relative_to(site).as_posix() for x in site.rglob('*') if x.is_file()} == set(PAGES)
-    inventory = {}
-    for name in sorted((set(names) - set(old)) | set(CHANGES) | set(PAGES)):
-        if name.startswith('tests/fixtures/'):
-            continue  # Inventory only. No historical fixture is needed.
-        if name in PAGES:
-            data = (site / name).read_bytes()
-        elif name in CHANGES:
-            data = (ROOT / name).read_bytes()
-        else:
-            data = git('show', BASE + ':' + name)
+    names = [*PAGES, 'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json']
+    names.extend('src/datainsight/' + n + '.py' for n in MODULES)
+    names.extend('tests/' + n + '.py' for n in CASES)
+    hashes = {}
+    for name in names:
+        data = path_check(ROOT / name, ROOT).read_bytes()
         put(tree / name, data)
         assert (tree / name).read_bytes() == data
-        inventory[name] = sha(data)
-    put(out / 'inventory.json', dict(base=BASE, changes=CHANGES, old=old, files=inventory,
-        excluded=[n for n in names if n.startswith('tests/fixtures/')]))
-    return launch(tree, out, batch)
-
-
-def launch(tree, out, batch):
+        hashes[name] = sha(data)
+    put(out / 'inventory.json', hashes)
+    put(tree / 'inventory.json', hashes)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(tree / d) for d in ('src', 'tests')))
     with (out / 'run.log').open('xb') as log:
-        code = subprocess.call([sys.executable, '-B', '-m', 'test_public_evidence',
+        code = subprocess.call([sys.executable, '-B', '-m', module,
                                 '--batch', batch, '--isolated'], cwd=tree, env=env,
                                stdout=log, stderr=subprocess.STDOUT)
     put(out / 'exit.json', dict(exit_status=code, tree=str(tree)))
@@ -103,7 +77,8 @@ def guard(event, args):
         raise PermissionError('offline_only')
     if event == 'open' and isinstance(args[0], str):
         path = Path(args[0]).absolute()
-        if path.suffix.lower() == '.csv' and path != ROOT / 'tests/fixtures/w3' / ROOT.name / 'a1.csv':
+        if path.suffix.lower() == '.csv' and path not in {
+                ROOT / 'tests/fixtures/w3' / ROOT.name / n for n in ('a1.csv', 'bad.csv')}:
             raise PermissionError('unexpected_csv')
         project = ROOT.parents[2]
         if path.is_relative_to(project) and not any(path.is_relative_to(p) for p in
@@ -111,10 +86,11 @@ def guard(event, args):
             raise PermissionError('outside_simulation')
 
 
-def synthetic_context():
+def synthetic_context(variant='synthetic'):
+    assert variant in ('synthetic', 'total', 'bucket', 'scope')
     from datainsight import analysis as a, planning as p, feasibility as f, explanation as e
     assert ROOT == f.ROOT == p.ROOT == a.ROOT and ROOT.parent.name == '_scratch'
-    root = ROOT / 'outputs/synthetic'
+    root = ROOT / 'outputs' / variant
     f.LEGACY = root / 'profile-package/profile.json'
     f.BASELINE = sha(A1)
     f.OUTPUT = p.OUTPUT = root / 'upstream'
@@ -131,9 +107,9 @@ def synthetic_context():
     return docs
 
 
-def spawned(broken, *args):
+def spawned(broken, *args, variant='synthetic'):
     sys.addaudithook(guard)
-    synthetic_context()
+    synthetic_context(variant)
     from datainsight import analysis as a, feasibility as f
     if not broken:
         return a._worker(*args)
@@ -147,19 +123,31 @@ def spawned(broken, *args):
 
 
 def build_history():
+    from datainsight import analysis as a, feasibility as f
+    root = f.LEGACY.parent.parent
+    from datainsight import profile
+    package = profile.OUTPUT_POLICY.output_root / f.LEGACY.parent.name
+    profile.run_profile(a.source_check(a.SOURCE), profile.load_read_contract(), package)
+    profile.verify_profile_references(package)
+    fp = json.loads((package / 'fingerprints.json').read_bytes())
+    assert all(fp[k]['bytes_read'] == 150 and fp[k]['sha256'] == sha(A1) for k in ('before', 'after'))
+    for path in package.glob('*.json'):
+        data = path.read_bytes()
+        if path.name == 'profile.json':
+            # Adapt only the legacy status; preserve the actual pending original.
+            doc = f.parse(data)
+            assert doc['metrics']['summary']['values'] == [{'row_count': 10}]
+            assert doc['metrics']['behaviours']['values'] == [EXPECTED]
+            data = f.encoded(dict(doc, status='success'))
+        put(f.LEGACY.parent / path.name, data)
+    put(root / 'production-commands.json', {'synthetic': True})
+    return bind_history()
+
+
+def bind_history():
     from datainsight import analysis as a, feasibility as f, planning as p, planning_methods as m
-    from test_w2a import fixture
     from test_w2b1 import review_spec
     from test_w3 import terminal
-    root = f.LEGACY.parent.parent
-    package = fixture(root / 'generator')
-    for path in package.glob('*.json'):
-        if path.name == 'profile.json' or path.name == 'fingerprints.json' or path.name.endswith(('-evidence.json', '-result.json')):
-            data = path.read_bytes().replace(sha(b'controlled-w2a-aggregate-oracle-v1').encode(), sha(A1).encode())
-            if path.name == 'profile.json':
-                data = f.encoded(dict(f.parse(data), status='success'))
-            put(f.LEGACY.parent / path.name, data)
-    put(root / 'production-commands.json', {'synthetic': True})
     snapshot = f.load_accepted_profile(f.LEGACY, f.ACCEPTANCE)
     question = f.parse(a.read(a.QUESTION))
     snapshot['input_manifest']['files'].append({'path': f.relative(a.QUESTION), 'sha256': sha(a.read(a.QUESTION))})
@@ -207,6 +195,9 @@ def check_execution(directory):
     assert evidence['worker'] == dict(exitcode=0, reaped=True, terminated=False)
     assert evidence['before']['sha256'] == evidence['after']['sha256'] == sha(A1)
     assert evidence['query_count'] == 5 and evidence['sql']['behaviours']
+    check = evidence['reconciliation']
+    assert check['state'] == 'pass' and check['profile_summary']['row_count'] == 10
+    assert check['profile_buckets'] == EXPECTED and check['bytes_read'] == 150
     assert states == evidence['validation'] and set(states) == {'execution', 'metric', 'boundary'}
     assert all(v['state'] == 'pass' and v['evidence_ref'] == 'calculation-evidence.json' for v in states.values())
     lines = (directory / 'report.md').read_text('utf8').splitlines()
@@ -235,7 +226,10 @@ def regression():
                 [ROOT / 'README.md', *(ROOT / 'docs').rglob('*.md')]}
     before = pages()
     assert set(before) == set(PAGES)
-    put(ROOT / 'loaded.json', dict(modules=modules, pages=before, pythonpath=os.environ['PYTHONPATH']))
+    inventory = json.loads((ROOT / 'inventory.json').read_bytes())
+    assert all(sha((ROOT / n).read_bytes()) == h for n, h in inventory.items())
+    put(ROOT / 'loaded.json', dict(modules=modules, pages=before, hashes=inventory,
+                                   pythonpath=os.environ['PYTHONPATH']))
     def passed(name, **details):
         print(json.dumps(dict(case=name, **details)), flush=True)
 
@@ -336,6 +330,7 @@ def regression():
     put(ROOT / 'after.json', after)
     assert original == after and pages() == before
     passed('unchanged_manifests_decisions_pages')
+    return strategy
 
 
 def main():

@@ -1,5 +1,5 @@
 """W2-B1 fixed S2 entry, deterministic plans and explicit S3 review only."""
-import argparse
+from . import diagnostics as ui
 from copy import deepcopy
 import json
 import os
@@ -254,7 +254,7 @@ def verify_review(path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ui.Parser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     candidates = sub.add_parser('candidates')
     candidates.add_argument('--output-dir', type=Path, required=True)
@@ -318,17 +318,19 @@ def main(argv=None):
             'completed_at': f.now(), 'required_evidence_refs': list(REQUIRED)})
     except (ValueError, OSError, TypeError, KeyError, RecursionError) as error:
         reason = str(error) if type(error) is f.BoundaryError else 'controlled_planning_failure'
+        info = ui.failure(phase, reason, owned, phase=phase, exit_status=2)
+        if type(error) is f.BoundaryError:
+            info.update(getattr(error, 'details', {}))
         persisted = False
         if owned:
             try:
                 publish(directory, {'schema_version': '1.0', 'run_id': directory.name,
                     'command': args.command, 'status': 'failed', 'exit_status': 2,
-                    'phase': phase, 'reason_code': reason, 'failed_at': f.now()})
+                    'failed_at': f.now(), **info})
                 persisted = True
             except (ValueError, OSError, TypeError, KeyError):
                 pass
-        print(json.dumps({'status': 'failed', 'exit_status': 2, 'phase': phase,
-                          'reason_code': reason, 'failure_evidence_persisted': persisted}))
+        ui.emit(dict(info, failure_evidence_persisted=persisted))
         return 2
     print(json.dumps({'status': 'success', 'exit_status': 0, 'output_dir': str(directory),
                       'final_acceptance': 'not_performed', 'scope': 'S3_plan_and_metric_only'}))

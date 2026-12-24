@@ -1,49 +1,77 @@
-# 异常排查：计算前发现输入版本不一致
+# 异常排查：从终端诊断确认停止位置
 
-本例中，程序在创建执行目录后、启动计算进程前停止。本次执行未产生分组结果、三层校验记录或报告。已有报告仅适用于其对应的原始数据版本。
+分析命令 `execute` 的退出码区分参数解析、运行失败与执行成功。以下三种情况均在合成环境中通过命令行入口核对。
 
-## 示例条件与检测依据
+|退出码|输出流与含义|本次正式终态|
+|---|---|---|
+|2|标准错误，`invalid_arguments`，参数解析失败|尚未创建执行目录，无终态|
+|1|标准错误，运行中止，返回一条主要诊断|仅当 `failure_terminal_persisted=true` 时，按 `record` 查本次失败终态|
+|0|标准输出，`status=success`、`reason_code=ok`|核对执行目录的 `final-status.json` 和六份证据，报告仍待人工审阅|
 
-A1 是一份含 10 条记录的合成行为日志，也是保留策略绑定的预期版本。假设执行前仅将第 9 行的行为代码从 `share` 改为 `buy`，得到版本 A2。文件路径、行数和列数均未改变。
+失败时先看 `step` 和 `object`，再比较 `expected` 与 `actual`。`impact` 和 `next_step` 分别说明结果的可用性与下一步核查事项。自动化程序应按 `reason_code` 判断原因。
 
-策略和来源路径检查通过后，程序计算输入文件的 SHA-256 摘要。此时读取的是 A2，所得摘要与策略绑定的 A1 摘要不同。程序据此停止。第 9 行的改动来自示例设定，程序只检测到文件版本不一致。
+## 输入版本变化：计算尚未开始
 
-## 终端信息
+在合成验证中，策略绑定的是 10 行行为日志 A1。测试将第 9 行的行为代码从 `share` 改为 `buy`，形成 A2，并在同一路径执行。程序在创建执行目录后读取整个文件，发现 SHA-256 与绑定值不同，随即停止。本次没有产生计数、三层校验记录或报告。旧报告仅适用于原版本。
 
-以下两行根据 `datainsight.analysis` 的 `execute` 分支推演，假设两份失败记录均写入成功。示例未实际运行。
+以下摘录展示字段含义，两个摘要以版本名代替。实际输出中的摘要均为完整的十六进制值。
 
-```jsonl
-{"phase": "execute", "reason_code": "source_version_changed", "failure_evidence_persisted": true, "failure_terminal_persisted": true, "failure_operation_persisted": true}
-{"phase": "execute", "reason_code": "w3_failed"}
+```json
+{
+  "status": "failed",
+  "reason_code": "source_version_changed",
+  "step": "核对来源版本",
+  "object": "输入文件 SHA-256",
+  "expected": "A1 的绑定摘要",
+  "actual": "A2 的实测摘要",
+  "failure_terminal_persisted": true,
+  "record": "final-status.json"
+}
 ```
 
-两行依次写入标准错误，命令退出码为 1。第一行由执行函数输出，`source_version_changed` 指明版本不一致。第二行由命令行入口输出，单凭 `w3_failed` 无法判断具体原因。
+1. 确认终端中的 `directory` 显示已创建本次目录。若 `record` 为 `final-status.json`，只需打开本次 `--output-dir` 下的该文件，核对失败步骤、两侧摘要和 `exit_status=1`。
+2. 核对策略要求的版本及来源。诊断中的实测值来自失败时的读取。事后重算只反映当前文件。第 9 行的改动来自测试设定，程序无法仅凭摘要确定差异行、修改人或原因。
+3. 保留现场。继续使用 A1 前须核实恢复来源和全部绑定，并使用新的执行目录。采用 A2 则需重新建立画像、诊断、方法审核和保留策略。当前入口依赖指定历史证据，不会自动换源、改写摘要或重试。
 
-## 失败后可查的文件
+### 父进程通过后，子进程发现换版
 
-程序先尝试记录操作失败，再独立尝试写入失败终态。两份文件均位于本次 `--output-dir` 指定的执行目录。
+在另一组合成验证中，父进程核对 A1 后，测试在子进程启动前将文件换为 A2。子进程重新读取时返回 `worker_source_version_changed`。诊断给出策略绑定摘要和子进程当时的实测摘要，固定查询尚未开始。核查两个进程读取之间是否发生了文件替换。
 
-|文件|对应的留存标志|本例可核对的字段|
+## 来源检查、画像与证据复核
+
+`inspect` 使用调用方预建的空目录。来源缺失时为 `missing / file_missing`，空文件为 `unreadable / empty_file`。两者均在标准输出给出诊断并以 2 退出。按 `record` 核对本次检查记录。检查不会生成分析终态。
+
+|入口与原因码|两侧依据|影响|
 |---|---|---|
-|`operation.json`|`failure_operation_persisted`|`phase=failed`、`reason_code=source_version_changed`|
-|`final-status.json`|`failure_terminal_persisted`|`command=execute`、`status=failed`、`exit_status=1`|
+|`inspect` 的 `source_version_changed`|首次与末次检查观测，见 `fingerprints.json`|两次读取间内容变化，不能确认稳定版本|
+|`profile` 的 `source_version_changed`|预定版本与首次实测|尚未创建画像目录|
+|`profile` 的 `source_changed_during_profile`|画像开始与结束的实测摘要|即使已有统计文件，也不能采用本次画像|
+|`replay` 的 `replay_source_changed`|原证据登记版本与复核前实测|尚未创建复核目录|
+|`replay` 的 `source_changed_during_replay`|复核前后实测摘要|来源发生变化，复核未通过|
+|`replay` 的 `result_digest_mismatch`|登记的结果文件摘要与读取所得摘要|先检查留存结果文件，不能据此判断来源换版|
+|`replay` 的 `replay_mismatch`|来源指纹一致，重新计算的结果与留存结果不同|核查模板、登记结果和环境|
 
-只有两个标志均为 `true` 时，`failure_evidence_persisted` 才为 `true`。失败终态不列具体原因。本例停止时，执行目录尚未写入 `bindings.json`，失败记录也未保存实测摘要或差异行。
+画像与复核运行失败时，标准输出给出诊断，退出码为 2。若 `record` 指向 `final-status.json`，可从本次输出目录核实失败原因。若为 `null`，请依据终端信息判断是否已创建目录及能否留存记录。
 
-## 人工排查顺序
+## 按停止阶段排查
 
-1. **确认本次执行。** 保留两行标准错误和退出码，按留存标志检查执行目录。若某项为 `false`，以实际可读的文件为准。
-2. **查明预期版本。** 根据 `--strategy` 找到 `strategy.json` 所在的策略目录。核对策略终态和文件摘要，确认 `bindings_hash` 与同目录的 `bindings.json` 一致。从后者的 `dataset_version` 读取预期摘要。
-3. **核对当前文件。** 在有读取权限时，重新计算指定来源的完整文件摘要。事后计算只能确认检查时的版本。若需定位差异行，应取得两个时点的可信副本进行比较。仅凭错误码无法确定修改人或变更原因。
+|原因码|可确认的事实|核查重点|
+|---|---|---|
+|`reading_schema`|画像的五列声明不符合契约。若声明明确缺少 `behaviour`，诊断会列出列名|核对画像声明、列序及类型|
+|`strict_csv_parse_failed`|无表头 CSV 严格读取失败|核查列数、分隔符、引号和编码。不能据此断言缺少哪一列或定位到某一行|
+|`evidence_missing_or_size`|策略或相关证据缺失或超限|检查策略目录及其独立终态|
+|`acceptance_missing`、`acceptance_conflict`、`acceptance_identity_changed`|登记原件缺失、两处内容冲突或摘要不符|核对指定原件的来源和登记摘要，保留冲突副本|
+|`profile_version_mismatch`、`profile_scope_mismatch`|输入版本、字节数或统计依据不一致，无法比较|核查前后指纹、读取契约及统计模板|
+|`profile_total_mismatch`、`profile_bucket_mismatch`|同口径下总数或某一组计数不符|按诊断对象对照画像值与执行值，即使总数一致也须核实各组|
 
-## 恢复条件
+策略或验收依据检查可能在创建执行目录前停止。若终端显示未创建本次目录，请直接使用终端诊断。不要将同名旧目录中的文件认作本次证据。
 
-保留失败现场，先确认应采用的数据版本。若继续使用 A1，需核实恢复来源、文件摘要和全部上游依据，再使用新的执行目录。若改用 A2，需为新版本重新建立画像、诊断、方法审核和保留策略等依据。当前入口依赖指定的历史证据，直接替换文件或修改摘要无法完成版本切换。
+## 写入中断与失败终态
 
-## 其他停止阶段
+合成故障注入分别模拟了写入失败、计算进程失败，以及报告和成功终态临时文件写入后超时。最后一种情况下，`execution_deadline` 对应的步骤为“发布正式终态”。目录中可能同时存在报告、待完成的操作记录、`final-status-success.tmp` 和正式的失败终态。
 
-策略加载或来源路径检查失败时，程序可能尚未创建执行目录，终端也可能只显示 `w3_failed`。此时优先核查参数、策略证据及读取权限。
+`failure_operation_persisted` 表示操作记录可读取，`failure_terminal_persisted` 表示失败终态已写入。两者均为真时，`failure_evidence_persisted` 才为真。操作记录可能早于故障生成。若正式终态无法写入，`record` 为 `null`，请保留终端诊断。
 
-若执行在更晚阶段中断，目录中可能已有报告、单项通过的校验记录或终态临时文件。它们均不足以证明执行完成。采纳结果前，须确认正式的 `final-status.json` 对应本次 `execute`，状态为 `success`、退出码为 0，且所列必需文件齐全、摘要一致。
+本次结果只有在[执行终态与六份证据核查](guide.md)一致后才可进入人工审阅。报告、临时文件、单项校验通过或旧操作记录中的完成标记均不能替代正式成功终态。
 
-[完整的执行证据核查方法](guide.md) · [返回首页](../README.md)
+[返回首页](../README.md)

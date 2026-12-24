@@ -1,5 +1,5 @@
 """Fixed-policy W1-A CLI. Network guard covers this Python process only."""
-import argparse
+from . import diagnostics as ui
 from dataclasses import asdict
 import json
 import os
@@ -56,7 +56,7 @@ def profile_entry(args, attempts):
         if directory.exists():
             raise BoundaryError('output_exists')
         owned_directory = True
-        phase = 'computation'
+        phase = 'computation' if args.command == 'profile' else 'replay'
         if args.command == 'profile':
             source = validate_source(SourceRequest('textbook_userbehavior', PRODUCTION, 'file',
                 'configs/w1b-read-contract-v1.json'), AccessPolicy((PRODUCTION,), ROOT / 'tests/fixtures', ROOT / 'outputs/W1-B'))
@@ -87,27 +87,39 @@ def profile_entry(args, attempts):
             'status': 'success', 'exit_status': 0, 'completed_at': now(),
             'required_evidence_refs': ['reference-check.json', 'environment.json',
                 'network-observation.json', 'cli-command.json']})
-    except (BoundaryError, OSError, ValueError, KeyError, TypeError):
+    except Exception as error:
+        created = owned_directory and directory.is_dir()
+        code = error.code if isinstance(error, BoundaryError) and error.code in ui.DETAIL else 'controlled_profile_operation_failed'
+        if isinstance(error, OSError):
+            if phase in ('computation', 'replay', 'reference_verification'):
+                code = 'profile_io_failed'
+            elif created:
+                code = 'write_failed'
+        info = ui.failure(phase, code, created, phase=phase, exit_status=2)
+        if isinstance(error, p.DigestMismatch):
+            info.update(expected=error.expected, actual=error.actual)
+            if code == 'source_version_changed':
+                info.update(object='画像预定版本与首次实测 SHA-256', next_step='核对固定来源与画像预定版本')
         failure_persisted = False
-        if owned_directory and directory.is_dir():
+        if created:
             try:
                 publish_final_status(directory, {'run_id': directory.name, 'command': args.command,
                     'status': 'failed', 'exit_status': 2, 'failed_at': now(), 'phase': phase,
-                    'reason_code': 'controlled_profile_operation_failed'})
+                    **info})
                 failure_persisted = True
             except (BoundaryError, OSError, ValueError, KeyError, TypeError):
                 # An unwritable directory cannot publish either terminal state.
                 # Computation artifacts remain explicitly pending, never success.
                 pass
-        print(json.dumps({'status': 'failed', 'reason_code': 'controlled_profile_operation_failed',
-                          'failure_evidence_persisted': failure_persisted}))
+        ui.emit(dict(info, failure_evidence_persisted=failure_persisted,
+                     record='final-status.json' if failure_persisted else None))
         return 2
     print(json.dumps({'status': 'success', 'output_dir': str(directory)}))
     return 0
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = ui.Parser()
     sub = parser.add_subparsers(dest='command', required=True)
     cli = sub.add_parser('inspect')
     cli.add_argument('--source', choices=['textbook_userbehavior'], required=True)
@@ -128,11 +140,15 @@ def main():
     directory = args.output_dir
     if args.command in ('profile', 'replay'):
         return profile_entry(args, attempts)
+    prepared = False
+    phase = 'preflight'
     try:
         # Require caller-created empty run directory inside the fixed output boundary.
         output_target(directory / 'inspection.json', POLICY)
         if any(directory.iterdir()):
             raise BoundaryError('run_directory_not_empty')
+        prepared = True
+        phase = 'inspect'
         config = read_config()
         if config['path'] != str(PRODUCTION) or config['source_id'] != args.source:
             raise BoundaryError('config_policy_mismatch')
@@ -146,10 +162,17 @@ def main():
             inspection = inspect_file(source)
             after = fingerprint_file(source)
             equal = before.sha256 == after.sha256 and before.bytes_read == after.bytes_read
+        phase = 'write'
         save('fingerprints.json', {'before': asdict(before) if before else None,
             'after': asdict(after) if after else None, 'consistent': equal}, directory)
         if equal is False:
             save('error.json', {'code': 'source_changed', 'stage': 'S0'}, directory)
+            info = ui.failure('inspect', 'source_version_changed', False, exit_status=2)
+            info.update(directory='调用方预建的检查目录', object='来源检查首次与末次观测 SHA-256',
+                        expected=before.sha256, actual=after.sha256, hash_consistent=False,
+                        record='fingerprints.json', failure_evidence_persisted=True,
+                        next_step='核查两次检查之间的文件变动，保留两次观测')
+            ui.emit(info)
             return 2
         report = InspectionReport('1.0', directory.name, 'S0', args.source,
             'configs/w1a-source.json#path', inspection, after, request.read_contract_ref,
@@ -157,6 +180,12 @@ def main():
                         'column_types', 'time_unit', 'timezone', 'business_semantics'],
             inspection.errors, 'not_applicable')
         artifact = write_inspection(report, directory / 'inspection.json', POLICY)
+        if inspection.status != 'needs_configuration':
+            info = ui.failure('inspect', inspection.reason_code, False, exit_status=2)
+            info.update(status=inspection.status, directory='调用方预建的检查目录',
+                        record='inspection.json', failure_evidence_persisted=True, hash_consistent=equal)
+            ui.emit(info)
+            return 2
         save('environment.json', {'recorded_at': now(), 'executable': sys.executable,
             'version': sys.version, 'prefix': sys.prefix, 'temp_directory': tempfile.gettempdir(),
             'process_variables': {k: os.environ.get(k) for k in ('TEMP', 'TMP', 'TMPDIR',
@@ -169,9 +198,16 @@ def main():
         print(json.dumps({'status': inspection.status, 'reason_code': inspection.reason_code,
                           'run_id': directory.name, 'hash_consistent': equal}))
         return 0 if inspection.status == 'needs_configuration' else 2
-    except (BoundaryError, OSError, ValueError, KeyError) as error:
-        code = error.code if isinstance(error, BoundaryError) else 'controlled_operation_failed'
-        print(json.dumps({'status': 'failed', 'reason_code': code}))
+    except Exception as error:
+        code = 'controlled_operation_failed'
+        if isinstance(error, BoundaryError) and error.code in ui.DETAIL:
+            code = error.code
+        elif isinstance(error, OSError):
+            code = 'write_failed' if phase == 'write' else 'read_failed'
+        info = ui.failure(phase, code, False, exit_status=2)
+        if prepared:
+            info['directory'] = '调用方预建的检查目录'
+        ui.emit(dict(info, record=None, failure_evidence_persisted=False))
         return 2
 
 

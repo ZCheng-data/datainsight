@@ -9,6 +9,7 @@ import duckdb
 from .inspection import BoundaryError, ValidatedSource, normalized, check_components, validate_source
 
 ROOT = Path(__file__).resolve().parents[2]
+PRODUCTION = Path('D:/大数据项目/电商用户行为分析/第9章/UserBehavior.csv')
 COLUMNS = ('user_id', 'goods_id', 'category_id', 'behaviour', 'timestamp')
 CONTRACT_PATH = ROOT / 'configs/w1b-read-contract-v1.json'
 EXPECTED = {
@@ -96,8 +97,7 @@ def validate_profile_source(source: ValidatedSource, contract: ValidatedReadCont
         raise BoundaryError('invalid_profile_source')
     # Revalidate actual path; caller-created policy cannot grant new access.
     from .inspection import AccessPolicy
-    production = Path('D:/大数据项目/电商用户行为分析/第9章/UserBehavior.csv')
-    policy = AccessPolicy((production,), ROOT / 'tests/fixtures', ROOT / 'outputs/W1-B')
+    policy = AccessPolicy((PRODUCTION,), ROOT / 'tests/fixtures', ROOT / 'outputs/W1-B')
     checked = validate_source(source.request, policy)
     if checked.path != source.path or source.request.mode != 'file' or source.path.suffix.lower() != '.csv':
         raise BoundaryError('profile_source_mismatch')
@@ -240,20 +240,43 @@ def contract_identity(contract):
     loaded = load_read_contract()
     if loaded != contract:
         raise BoundaryError('contract_changed')
-    return hashlib.sha256(CONTRACT_PATH.read_bytes()).hexdigest()
+    try:
+        return hashlib.sha256(CONTRACT_PATH.read_bytes()).hexdigest()
+    except OSError:
+        raise BoundaryError('read_contract_load_failed') from None
+
+
+class DigestMismatch(BoundaryError):
+    """Two validated digests observed at the comparison site."""
+    def __init__(self, code, expected, actual):
+        super().__init__(code)
+        self.expected = expected
+        self.actual = actual
+
+
+def source_fingerprint(source):
+    try:
+        return fingerprint_file(source)
+    except FileNotFoundError:
+        raise BoundaryError('file_missing') from None
+    except PermissionError:
+        raise BoundaryError('permission_denied') from None
+    except OSError:
+        raise BoundaryError('read_failed') from None
 
 
 def run_profile(source: ValidatedSource, contract: ValidatedReadContract, output_dir: Path) -> ProfileRun:
     from .profile_templates import ProfileTemplateId, VERSION
     source = validate_profile_source(source, contract)
     contract_hash = contract_identity(contract)
-    before = fingerprint_file(source)
-    production = source.path == Path('D:/大数据项目/电商用户行为分析/第9章/UserBehavior.csv')
+    before = source_fingerprint(source)
+    production = source.path == PRODUCTION
     if production and before.sha256 != BASELINE:
-        raise BoundaryError('source_version_changed')
+        raise DigestMismatch('source_version_changed', BASELINE, before.sha256)
     directory = new_output(output_dir)
     run_id = directory.name
     try:
+        strict_csv_check(source, contract)
         metrics = {}
         for template in ProfileTemplateId:
             started = now()
@@ -275,11 +298,11 @@ def run_profile(source: ValidatedSource, contract: ValidatedReadContract, output
             save_profile_json(directory / (template.value + '-evidence.json'), data)
             metrics[template.value] = {'evidence_id': evidence_id, 'result_ref': result_ref,
                                        'values': evidence.result.rows}
-        after = fingerprint_file(source)
+        after = source_fingerprint(source)
         save_profile_json(directory / 'fingerprints.json', {'before': asdict(before), 'after': asdict(after),
             'consistent': before.sha256 == after.sha256})
         if before.sha256 != after.sha256:
-            raise BoundaryError('source_changed_during_profile')
+            raise DigestMismatch('source_changed_during_profile', before.sha256, after.sha256)
         save_profile_json(directory / 'profile.json', {'schema_version': '1.0', 'run_id': run_id,
             'stage': 'S1', 'status': 'computed_pending_finalization', 'dataset_version': before.sha256,
             'reading_schema': [{'name': name, 'type': 'VARCHAR'} for name in COLUMNS],
@@ -289,7 +312,10 @@ def run_profile(source: ValidatedSource, contract: ValidatedReadContract, output
                 'timestamp unit and timezone unknown; no dates', 'no business conclusions']})
         return ProfileRun(run_id, 'computed_pending_finalization', str(directory / 'profile.json'))
     except (BoundaryError, OSError):
-        save_profile_json(directory / 'failure.json', {'status': 'failed', 'reason_code': 'profile_run_failed'})
+        try:
+            save_profile_json(directory / 'failure.json', {'status': 'failed', 'reason_code': 'profile_run_failed'})
+        except (BoundaryError, OSError):
+            pass  # Preserve the primary failure even if its auxiliary record cannot be saved.
         raise
 
 
@@ -411,19 +437,20 @@ def replay_profile_evidence(evidence_ref: Path, output_dir: Path) -> ReplayResul
         raise BoundaryError('invalid_result_reference')
     result_path = Path(evidence_ref).parent / ref
     payload = read_evidence_bytes(result_path)
-    if hashlib.sha256(payload).hexdigest() != data['result_sha256']:
-        raise BoundaryError('result_digest_mismatch')
+    actual = hashlib.sha256(payload).hexdigest()
+    if actual != data['result_sha256']:
+        raise DigestMismatch('result_digest_mismatch', data['result_sha256'], actual)
     saved = parse_evidence_bytes(payload)
     validate_profile_result(template, saved)
-    policy = AccessPolicy((Path('D:/大数据项目/电商用户行为分析/第9章/UserBehavior.csv'),),
+    policy = AccessPolicy((PRODUCTION,),
                           ROOT / 'tests/fixtures', OUTPUT_POLICY.output_root)
     source = validate_source(SourceRequest(data['source_id'], Path(data['source_path']), 'file', data['read_config_ref']), policy)
-    before = fingerprint_file(source)
+    before = source_fingerprint(source)
     if before.sha256 != data['dataset_version']:
-        raise BoundaryError('replay_source_changed')
+        raise DigestMismatch('replay_source_changed', data['dataset_version'], before.sha256)
     directory = new_output(output_dir)
     evidence = execute_profile_template(template, source, contract)
-    after = fingerprint_file(source)
+    after = source_fingerprint(source)
     consistent = before.sha256 == after.sha256 and evidence.result.rows == saved
     save_profile_json(directory / 'replay.json', {'status': 'computed_pending_finalization' if consistent else 'failed',
         'consistent': consistent, 'original_evidence_id': data['evidence_id'],
@@ -431,6 +458,8 @@ def replay_profile_evidence(evidence_ref: Path, output_dir: Path) -> ReplayResul
         'result': evidence.result.rows, 'fingerprints': {'before': asdict(before), 'after': asdict(after)}})
     save_profile_json(directory / 'fingerprints.json', {'before': asdict(before), 'after': asdict(after),
         'consistent': before.sha256 == after.sha256})
+    if before.sha256 != after.sha256:
+        raise DigestMismatch('source_changed_during_replay', before.sha256, after.sha256)
     if not consistent:
         raise BoundaryError('replay_mismatch')
     return ReplayResult('computed_pending_finalization', True, str(directory / 'replay.json'))

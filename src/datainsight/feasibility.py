@@ -1,5 +1,5 @@
 """Offline W2-A adapter and independent CLI; input files never grant access."""
-import argparse
+from . import diagnostics as diag_ui
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -48,8 +48,10 @@ class BoundaryError(ValueError):
     pass
 
 
-def fail(reason):
-    raise BoundaryError(reason)
+def fail(reason, **details):
+    error = BoundaryError(reason)
+    error.details = details
+    raise error
 
 
 def now():
@@ -146,6 +148,7 @@ ACCEPTANCE_HASHES = {
 def read_acceptance(logical):
     if logical not in ACCEPTANCE_HASHES:
         fail('acceptance_path_not_allowed')
+    details = {'object': logical.name, 'expected': ACCEPTANCE_HASHES[logical]}
     data = None
     for path in (logical, ARCHIVE / logical.name):
         path_check(path, ROOT)
@@ -155,12 +158,12 @@ def read_acceptance(logical):
             continue
         current = read_bytes(path)
         if data is not None and current != data:
-            fail('acceptance_conflict')
+            fail('acceptance_conflict', actual={'原位置': digest(data), '本地': digest(current)}, **details)
         data = current
     if data is None:
-        fail('acceptance_missing')
+        fail('acceptance_missing', **details)
     if digest(data) != ACCEPTANCE_HASHES[logical]:
-        fail('acceptance_identity_changed')
+        fail('acceptance_identity_changed', actual=digest(data), **details)
     return data
 
 
@@ -249,6 +252,12 @@ def load_accepted_profile(profile_ref, acceptance_ref):
         fail('profile_identity')
     hash_value(profile['dataset_version'])
     if profile['reading_schema'] != [{'name': name, 'type': 'VARCHAR'} for name in COLUMNS]:
+        schema = profile['reading_schema']
+        if isinstance(schema, list) and all(isinstance(item, dict) and type(item.get('name')) is str
+                                            for item in schema):
+            missing = [col for col in COLUMNS if not any(item['name'] == col for item in schema)]
+            if missing:
+                fail('reading_schema', actual='声明缺少 ' + '、'.join(missing))
         fail('reading_schema')
     if type(profile['limitations']) is not list or not all(type(v) is str for v in profile['limitations']):
         fail('profile_limitations')
@@ -452,7 +461,8 @@ def decision_check(decision, diagnosis):
     timestamp(decision['confirmed_at'])
     if decision['decision'] == 'accept' and (diagnosis['request_state'] != 'valid'
                                            or diagnosis['capability'] != 'supported'):
-        fail('accept_prerequisites_unmet')
+        is_funnel = any(item['rule_id'] == 'P-STRICT-FUNNEL' for item in diagnosis['prerequisite_checks'])
+        fail('accept_prerequisites_unmet', **(diag_ui.funnel() if is_funnel else {}))
 
 
 def record_s2_decision(diagnosis, decision, output_dir):
@@ -555,7 +565,7 @@ def environment():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = diag_ui.Parser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     diag = sub.add_parser('diagnose')
     diag.add_argument('--question', type=Path)
@@ -629,20 +639,28 @@ def main(argv=None):
             'status': 'success', 'exit_status': 0, 'completed_at': now(), 'required_evidence_refs': list(REQUIRED)})
     except (ValueError, OSError, KeyError, TypeError, RecursionError) as error:
         reason = str(error) if type(error) is BoundaryError else 'controlled_w2a_operation_failed'
+        info = diag_ui.failure(phase, reason, owned, phase=phase, exit_status=2)
+        if type(error) is BoundaryError:
+            info.update(getattr(error, 'details', {}))
         persisted = False
         if owned:
             try:
                 publish(directory, {'schema_version': '1.0', 'run_id': directory.name,
                     'command': args.command, 'status': 'failed', 'exit_status': 2,
-                    'failed_at': now(), 'phase': phase, 'reason_code': reason})
+                    'failed_at': now(), **info})
                 persisted = True
             except (ValueError, OSError, KeyError, TypeError):
                 pass
-        print(json.dumps({'status': 'failed', 'phase': phase, 'exit_status': 2,
-                          'reason_code': reason, 'failure_evidence_persisted': persisted}))
+        diag_ui.emit(dict(info, failure_evidence_persisted=persisted))
         return 2
-    print(json.dumps({'status': 'success', 'exit_status': 0, 'output_dir': str(directory),
-                      'acceptance_scope': 'S2_only', 'final_acceptance': 'not_performed'}))
+    summary = {}
+    if args.command == 'diagnose':
+        summary = dict(request_state=diagnosis['request_state'], capability=diagnosis['capability'],
+                       eligible_method_ids=diagnosis['eligible_method_ids'])
+        if question and question['intent'] == 'strict_funnel':
+            summary.update(diag_ui.funnel())
+    diag_ui.emit(dict(status='success', exit_status=0, output_dir=str(directory),
+                      acceptance_scope='S2_only', final_acceptance='not_performed', **summary))
     return 0
 
 

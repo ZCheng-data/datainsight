@@ -26,7 +26,11 @@
 |`datainsight.planning`|`candidates`|固定的历史诊断及接受记录|生成候选方案和预期输出结构|
 |`datainsight.planning`|`review`|指定的方案集|核对方案及口径，记录审核决定|
 |`datainsight.analysis`|`strategy`|固定的历史方案审核记录|核验已批准的方案，记录保留策略|
-|`datainsight.analysis`|`execute`|策略文件、上游证据及指定来源|核对版本，执行固定 SQL，校验并生成报告草稿|
+|`datainsight.analysis`|`execute`|策略文件、上游证据及指定来源|执行固定 SQL，与画像对账，校验并生成报告草稿|
+
+### 诊断成功与执行资格
+
+`diagnose` 退出码为 0 只表示诊断完成。还需查看 `capability` 和 `eligible_method_ids`。例如，合成验证中的严格漏斗问题缺少已确认的主体、事件、时间顺序和关联定义，诊断返回 `unsupported`，可选方法为空。尝试接受该诊断会返回 `accept_prerequisites_unmet`，退出码为 2。当前执行入口仍限于行为记录计数。
 
 ### 人工决定
 
@@ -40,13 +44,23 @@
 
 `execute` 通过 `--strategy` 引用上述策略文件，通过 `--output-dir` 指定尚不存在的执行目录。两个目录各有独立的 `final-status.json`。核实报告时使用执行目录中的终态及证据。
 
+## 从成功提示核实一次计数
+
+以下为合成 A1 在隔离环境中的核查路径。测试使用合成的上游审核材料，分别运行画像统计和执行查询。公开仓库不具备真实运行所需的历史输入。
+
+1. 确认终端显示 `phase=execute`、`status=success`、`reason_code=ok`，进程退出码为 0。按 `record` 打开本次执行目录的 `final-status.json`，核实下列六份证据。
+2. 在 `calculation-evidence.json` 中核对 `reconciliation`。程序先比较画像与执行前后的文件指纹和字节数，再核对读取契约、固定模板及指标定义。只有依据一致时才比较总数和各组计数。
+3. 合成 A1 使用 LF 换行，共 150 字节。按 `profile_ref` 查找画像同目录的 `summary-result.json` 和 `behaviours-result.json`，对照执行目录的 `result.json`。两侧均为 10 条，按 `pv`、`fav`、`cart`、`buy`、`missing`、`other` 的顺序分别为 2、1、1、2、1、3 条。核实报告中的 `buy` 为 2 条，再独立审阅解释范围。
+
+新执行在对账不一致时停止，不生成成功报告。旧证据若没有 `reconciliation`，仅能按当时留存的证据复核，不能推断曾通过这项检查。
+
 ## 执行证据核查
 
 先核对执行目录的 `final-status.json`。确认 `run_id` 与目录名一致、`schema_version=1.0`、完成时间有效，并核实 `command=execute`、`status=success`、`exit_status=0` 和 `human_review_state=pending`。检查 `required_hashes` 恰好列出以下六份文件，逐份重算 SHA-256 并与清单比对。
 
 |文件|核查内容|
 |---|---|
-|`operation.json`|实际命令、参数与运行环境|
+|`operation.json`|命令类型、运行环境和操作阶段。pending_finalization 表示尚待正式终态确认|
 |`bindings.json`|数据版本、问题、读取契约、方法和上游文件摘要|
 |`report.md`|草稿中的分组名称和记录数|
 |`result.json`|各组计数，例如 `buckets.buy` 应与草稿中的 `buy` 条数一致|

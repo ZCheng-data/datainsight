@@ -1,5 +1,5 @@
 """W3: one fixed method, explicit preservation receipt and local pending draft."""
-import argparse
+from . import diagnostics as ui
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -66,13 +66,17 @@ class W3Run:
     value: dict
 
 
-def fail(reason):
+def fail(reason, **details):
     SAFE_REASONS.add(reason)
-    f.fail(reason)
+    f.fail(reason, **details)
 
 
 def safe_reason(error):
+    if type(error) is not f.BoundaryError:
+        return 'w3_internal_failure'
     reason = str(error)
+    if reason in ui.DETAIL:
+        return reason
     known = {'invalid_object_keys', 'profile_result_structure', 'profile_result_type',
              'profile_result_byte_boundary', 'profile_result_row_boundary', 'profile_result_invalid',
              'file_missing_or_size_boundary', 'invalid_success_terminal', 'planning_terminal_invalid',
@@ -216,7 +220,7 @@ def check_context(context):
 def operation(command, phase, reason='ok'):
     import duckdb
     return {'schema_version': '1.0', 'command': command, 'phase': phase, 'reason_code': reason,
-        'argv': sys.argv[1:], 'cwd': str(ROOT), 'recorded_at': f.now(),
+        'argv': [command], 'cwd': 'project_root', 'recorded_at': f.now(),
         'recorded_at_source': 'python_datetime_utc', 'python_version': sys.version.split()[0],
         'duckdb_version': duckdb.__version__, 'model_usage': 'not_applicable',
         'network': 'not_requested', 'human_review_state': 'pending',
@@ -246,10 +250,16 @@ def record_preservation_decision(context, decision, output_dir):
         'confirmed_at': decision.confirmed_at, 'recorded_at': f.now(),
         'recorded_at_source': 'python_datetime_utc', 'scope': 'S3.5_preserve_all_only',
         'strategy_version': STRATEGY_VERSION, 'bindings_hash': f.digest(payload(context.bindings))}
-    hashes = {'bindings.json': save(directory / 'bindings.json', context.bindings),
-              'strategy.json': save(directory / 'strategy.json', value),
-              'operation.json': save(directory / 'operation.json', operation('strategy', 'recorded'))}
-    success(directory, 'strategy', hashes)
+    phase = 'write'
+    try:
+        hashes = {'bindings.json': save(directory / 'bindings.json', context.bindings),
+                  'strategy.json': save(directory / 'strategy.json', value),
+                  'operation.json': save(directory / 'operation.json', operation('strategy', 'recorded'))}
+        phase = 'final_status_publication'
+        success(directory, 'strategy', hashes)
+    except (Exception, KeyboardInterrupt) as error:
+        record_failure(directory, 'strategy', phase, error)
+        raise
     return StrategyReceipt(value)
 
 
@@ -392,7 +402,9 @@ def _worker(send, strategy_ref, bindings_hash, strategy_hash, seconds):
         remaining(end)
         before = fingerprint(SOURCE, end)
         if before['sha256'] != context.bindings['dataset_version']:
-            fail('worker_source_version_changed')
+            send.send_bytes(payload({'status': 'failed', 'reason_code': 'worker_source_version_changed',
+                                     'observed_sha256': before['sha256']}))
+            return
         value = calculate(context.bindings, strategy.value, str(SOURCE))
         remaining(end)
         send.send_bytes(payload(value))
@@ -431,7 +443,15 @@ def supervised(context, strategy, end):
             fail('worker_exit_failed')
         value = f.parse(raw)
         if value.get('status') != 'success':
-            allowed = {'worker_source_version_changed', 'worker_consumed_binding_changed',
+            if value.get('reason_code') == 'worker_source_version_changed':
+                actual = value.get('observed_sha256')
+                f.hash_value(actual)
+                expected = context.bindings['dataset_version']
+                if actual == expected:
+                    fail('worker_computation_failed')
+                fail('worker_source_version_changed', expected=expected, actual=actual,
+                     impact='固定查询尚未开始，本次无计算结果或报告')
+            allowed = {'worker_consumed_binding_changed',
                        'execution_deadline', 'resource_configuration_mismatch',
                        'worker_strategy_invalid', 'worker_source_invalid', 'worker_binding_changed'}
             reason = value.get('reason_code')
@@ -545,19 +565,86 @@ def render_report(claims, evidence):
     return data
 
 
+def reconcile(bindings, computation, before, after):
+    """Read only files already authenticated by the approved plan's manifest."""
+    bound = {item['path']: item['sha256'] for item in bindings['files']}
+
+    def verified(path):
+        data = f.read_bytes(path)
+        if f.digest(data) != bound.get(f.relative(path)):
+            fail('context_binding_changed')
+        return f.parse(data)
+
+    audit = verified(p.DIAGNOSIS.parent / 'reference-check.json')
+    folder = (ROOT / audit['profile_identity']['profile_ref']).parent
+    fp = verified(folder / 'fingerprints.json')
+    for phase, observed in (('before', before), ('after', after)):
+        prior = fp[phase]
+        if (prior['sha256'] != observed['sha256'] or prior['bytes_read'] != observed['bytes_read']
+                or prior['sha256'] != bindings['dataset_version']):
+            fail('profile_version_mismatch', object='画像指纹与执行指纹 ' + phase,
+                 expected=[prior['sha256'], prior['bytes_read']], actual=[observed['sha256'], observed['bytes_read']])
+    refs = {}
+    for template in (templates.ProfileTemplateId.SUMMARY, templates.ProfileTemplateId.BEHAVIOURS):
+        key = template.value
+        evidence = verified(folder / (key + '-evidence.json'))
+        if (evidence['read_config_sha256'] != bindings['read_contract_hash']
+                or evidence['template_sha256'] != templates.template_hash(template)
+                or evidence['sql'] != templates.build_template(template)
+                or computation['sql'][key] != evidence['sql']
+                or bindings['plan']['metric_definition'] != methods.definition()):
+            fail('profile_scope_mismatch')
+        path = folder / (key + '-result.json')
+        refs[key] = verified(path)[0]
+    result = computation['result']
+    summary = refs['summary']['row_count']
+    if summary != result['row_count']:
+        fail('profile_total_mismatch', object='画像 summary-result.json 与执行 row_count',
+             expected=summary, actual=result['row_count'])
+    for key in BUCKETS:
+        if refs['behaviours'][key] != result['buckets'][key]:
+            fail('profile_bucket_mismatch', object='画像 behaviours-result.json 与执行 buckets.' + key,
+                 expected=refs['behaviours'][key], actual=result['buckets'][key])
+    return {'state': 'pass', 'dataset_version': before['sha256'], 'bytes_read': before['bytes_read'],
+            'profile_summary': refs['summary'], 'profile_buckets': refs['behaviours'],
+            'profile_ref': audit['profile_identity']['profile_ref']}
+
+
+def failure_info(error, phase, created):
+    reason = safe_reason(error)
+    if isinstance(error, OSError) and phase in ('write', 'report', 'final_status_publication'):
+        reason = 'write_failed'
+    if reason == 'worker_source_version_changed':
+        phase = 'worker_source'
+    info = ui.failure(phase, reason, created, exit_status=1)
+    if type(error) is f.BoundaryError:
+        info.update(getattr(error, 'details', {}))
+    return info
+
+
 def execute_verified_plan(strategy_ref, output_dir):
     global QUERY_COUNT
     QUERY_COUNT = 0
     end = time.monotonic() + DEADLINE
-    context, strategy = load_strategy(strategy_ref)
-    remaining(end)
-    source_check(SOURCE)
-    directory = new_run(output_dir)
+    step = 'strategy'
+    try:
+        context, strategy = load_strategy(strategy_ref)
+        remaining(end)
+        step = 'source'
+        source_check(SOURCE)
+        step = 'preflight'
+        directory = new_run(output_dir)
+    except (Exception, KeyboardInterrupt) as error:
+        error.preflight_step = step
+        raise
+    phase = 'source'
     try:
         before = fingerprint(SOURCE, end)
         if before['sha256'] != context.bindings['dataset_version']:
-            fail('source_version_changed')
+            fail('source_version_changed', expected=context.bindings['dataset_version'], actual=before['sha256'])
+        phase = 'compute'
         computation = supervised(context, strategy, end)
+        phase = 'source'
         after = fingerprint(SOURCE, end)
         remaining(end)
         check_context(context)
@@ -566,26 +653,33 @@ def execute_verified_plan(strategy_ref, output_dir):
         remaining(end)
         if payload(latest_strategy.value) != payload(strategy.value):
             fail('strategy_changed_during_execution')
+        phase = 'reconcile'
+        comparison = reconcile(context.bindings, computation, before, after)
         result = computation['result']
+        phase = 'write'
         remaining(end)
         hashes = {'bindings.json': save(directory / 'bindings.json', context.bindings)}
         remaining(end)
         hashes['result.json'] = save(directory / 'result.json', result)
         remaining(end)
-        evidence = CalculationEvidence({**computation, 'before': before, 'after': after,
+        evidence = CalculationEvidence({**computation, 'reconciliation': comparison, 'before': before, 'after': after,
             'bindings_hash': f.digest(payload(context.bindings)), 'strategy_hash': f.digest(payload(strategy.value)),
             'strategy_ref': f.relative(Path(strategy_ref)), 'read_contract_hash': context.bindings['read_contract_hash'],
             'result_hash': hashes['result.json'], 'output_dir': str(directory),
             'claims': claims_for(result).values, 'deadline_seconds': DEADLINE})
+        phase = 'validate'
         validation = validate_s5(context, strategy, evidence)
         remaining(end)
         evidence.value['validation'] = validation.value
+        phase = 'write'
         hashes['calculation-evidence.json'] = save(directory / 'calculation-evidence.json', evidence.value)
         remaining(end)
         hashes['validation.json'] = save(directory / 'validation.json', validation.value)
         remaining(end)
+        phase = 'validate'
         if any(v['state'] != 'pass' for v in validation.value.values()):
             fail('s5_failed')
+        phase = 'report'
         report = render_report(claims_for(result), evidence)
         remaining(end)
         hashes['report.md'] = save(directory / 'report.md', report)
@@ -593,7 +687,8 @@ def execute_verified_plan(strategy_ref, output_dir):
         if read(directory / 'report.md') != render_report(claims_for(result), evidence):
             fail('report_changed')
         remaining(end)
-        hashes['operation.json'] = save(directory / 'operation.json', operation('execute', 'completed'))
+        phase = 'write'
+        hashes['operation.json'] = save(directory / 'operation.json', operation('execute', 'pending_finalization', 'pending'))
         remaining(end)
         # Consumer checks before final publication, rather than trusting write returns.
         for name, digest in hashes.items():
@@ -601,34 +696,42 @@ def execute_verified_plan(strategy_ref, output_dir):
                 fail('artifact_changed_before_publication')
             remaining(end)
         remaining(end)
+        phase = 'final_status_publication'
         value = success(directory, 'execute', hashes, end=end)
         return W3Run(value)
     except BaseException as error:
-        reason = safe_reason(error)
-        persisted = False
-        operation_persisted = (directory / 'operation.json').exists()
-        try:
-            if not operation_persisted:
-                save(directory / 'operation.json', operation('execute', 'failed', reason))
-                operation_persisted = True
-        except BaseException:
-            pass
-        try:
-            publish(directory, {'schema_version': '1.0', 'run_id': directory.name, 'command': 'execute',
-                'status': 'failed', 'exit_status': 1, 'completed_at': f.now(), 'required_hashes': {},
-                'human_review_state': 'pending'})
-            persisted = True
-        except BaseException:
-            pass
-        print(json.dumps({'phase': 'execute', 'reason_code': reason,
-                          'failure_evidence_persisted': persisted and operation_persisted,
-                          'failure_terminal_persisted': persisted,
-                          'failure_operation_persisted': operation_persisted}), file=sys.stderr)
+        record_failure(directory, 'execute', phase, error)
         raise
 
 
+def record_failure(directory, command, phase, error):
+    info = failure_info(error, phase, True)
+    operation_persisted = False
+    persisted = False
+    try:
+        target = directory / 'operation.json'
+        if not target.exists():
+            save(target, dict(operation(command, 'failed', info['reason_code']), **info))
+        # A failed exclusive write can leave a truncated file.
+        operation_persisted = f.parse(read(target)).get('command') == command
+    except BaseException:
+        pass
+    try:
+        publish(directory, {**info, 'schema_version': '1.1', 'run_id': directory.name, 'command': command,
+            'status': 'failed', 'exit_status': 1, 'completed_at': f.now(), 'required_hashes': {},
+            'human_review_state': 'pending'})
+        persisted = True
+    except BaseException:
+        pass
+    info.update(phase=command, failure_evidence_persisted=persisted and operation_persisted,
+                failure_terminal_persisted=persisted, failure_operation_persisted=operation_persisted,
+                record='final-status.json' if persisted else None)
+    error.execution_diagnostic = info
+    ui.emit(info, stderr=True)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser()
+    parser = ui.Parser()
     sub = parser.add_subparsers(dest='command', required=True)
     strategy = sub.add_parser('strategy')
     strategy.add_argument('--decision', choices=('preserve_all', 'reject', 'cancel'), required=True)
@@ -645,10 +748,14 @@ def main(argv=None):
                 StrategySpec(args.decision, args.actor, args.confirmed_at), Path(args.output_dir))
         else:
             execute_verified_plan(Path(args.strategy), Path(args.output_dir))
-        print(json.dumps({'phase': args.command, 'reason_code': 'ok', 'human_review_state': 'pending'}))
+        ui.emit(dict(phase=args.command, status='success', reason_code='ok', human_review_state='pending',
+                     record='final-status.json'))
         return 0
-    except (Exception, KeyboardInterrupt):
-        print(json.dumps({'phase': args.command, 'reason_code': 'w3_failed'}), file=sys.stderr)
+    except (Exception, KeyboardInterrupt) as error:
+        if not hasattr(error, 'execution_diagnostic'):
+            info = failure_info(error, getattr(error, 'preflight_step', 'strategy'), False)
+            ui.emit(dict(info, phase=args.command, failure_evidence_persisted=False,
+                         failure_terminal_persisted=False, failure_operation_persisted=False, record=None), stderr=True)
         return 1
 
 

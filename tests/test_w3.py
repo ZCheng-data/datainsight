@@ -33,12 +33,18 @@ def setup_chain(root, source, output):
     stack.enter_context(patch.object(f, 'FIXTURE', root))
     stack.enter_context(patch.object(f, 'OUTPUT', root / 'upstream'))
     stack.enter_context(patch.object(p, 'OUTPUT', root / 'upstream'))
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    real_hash = hashlib.sha256
-    def fixture_hash(data=b''):
-        return real_hash(source.read_bytes() if data == b'controlled-w2a-aggregate-oracle-v1' else data)
-    with patch('hashlib.sha256', side_effect=fixture_hash):
-        package = fixture(root)
+    # Independent aggregate computation, not a zero-row fixture with a substituted identity.
+    profile = a.profile
+    package = root / 'profile-package'
+    stack.enter_context(patch.object(a, 'SOURCE', source))
+    with patch.object(profile, 'OUTPUT_POLICY', a.AccessPolicy((), a.ROOT / 'tests/fixtures', root)):
+        profile.run_profile(a.source_check(source), profile.load_read_contract(), package)
+    put(package / 'fixture-acceptance.json', {'schema_version': '1.0', 'kind': 'controlled_fixture',
+        'dataset_version': hashlib.sha256(source.read_bytes()).hexdigest()})
+    for name in f.REQUIRED[1:]:
+        put(package / name, {'synthetic': True})
+    put(package / 'final-status.json', dict(run_id=package.name, command='profile', status='success',
+        exit_status=0, completed_at=f.now(), required_evidence_refs=list(f.REQUIRED[1:])))
     snapshot = f.load_accepted_profile(package / 'profile.json', package / 'fixture-acceptance.json')
     question = f.parse(a.read(a.QUESTION))
     snapshot['input_manifest']['files'].append({'path': f.relative(a.QUESTION), 'sha256': f.digest(a.read(a.QUESTION))})
