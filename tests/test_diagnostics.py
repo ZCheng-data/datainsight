@@ -63,7 +63,10 @@ def execution(name, strategy, reason=None, *, variant='synthetic', broken=False,
                    int(reason is not None), reason)
     final = folder / 'final-status.json'
     if not reason:
-        public.check_execution(folder)
+        if variant == 'contrast':
+            public.check_execution(folder, public.CONTRAST, public.DISTINCT)
+        else:
+            public.check_execution(folder)
     elif terminal:
         record = read(final)
         assert record['status'] == 'failed' and record['exit_status'] == 1
@@ -413,6 +416,11 @@ def main():
         raise RuntimeError('isolated_tree_required')
     strategy = public.regression()
     cases(strategy)
+    audit()
+    return 0
+
+
+def audit():
     inventory = read(ROOT / 'inventory.json')
     for name, digest in inventory.items():
         assert sha((ROOT / name).read_bytes()) == digest
@@ -426,6 +434,7 @@ def main():
     loaded = {name: module.__file__ for name, module in sys.modules.items()
               if name.startswith(('datainsight', 'test_public_evidence', 'test_w'))}
     loaded['test_diagnostics'] = __file__
+    loaded['__main__'] = sys.modules['__main__'].__file__
     assert all(Path(path).is_relative_to(ROOT) for path in loaded.values())
     put(ROOT / 'audit.json', dict(links=links, loaded=loaded, hashes=inventory))
     passed('loaded_files_and_links')

@@ -1,5 +1,6 @@
 """W3: one fixed method, explicit preservation receipt and local pending draft."""
 from . import diagnostics as ui
+from . import report_review
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -269,6 +270,15 @@ def load_strategy(path):
         fail('strategy_source_not_allowed')
     terminal(path.parent, 'strategy')
     value = f.parse(read(path))
+    check_receipt(value, path.parent.name)
+    bindings = f.parse(read(path.parent / 'bindings.json'))
+    context = load_w3_context(ROOT / bindings['s3_ref'])
+    if payload(bindings) != payload(context.bindings) or value['bindings_hash'] != f.digest(payload(bindings)):
+        fail('strategy_binding_changed')
+    return context, StrategyReceipt(value)
+
+
+def check_receipt(value, run_id):
     f.exact(value, ('schema_version', 'run_id', 'decision', 'actor', 'confirmation_basis', 'confirmed_at',
         'recorded_at', 'recorded_at_source', 'scope', 'strategy_version', 'bindings_hash'))
     if value['decision'] != 'preserve_all':
@@ -277,16 +287,11 @@ def load_strategy(path):
     f.timestamp(value['recorded_at'])
     if value['confirmed_at'] != 'not_provided':
         f.timestamp(value['confirmed_at'])
-    if (value['run_id'] != path.parent.name or value['scope'] != 'S3.5_preserve_all_only' or
+    if (value['run_id'] != run_id or value['scope'] != 'S3.5_preserve_all_only' or
             value['strategy_version'] != STRATEGY_VERSION or value['schema_version'] != '1.0' or
             value['confirmation_basis'] != 'explicit_strategy_argument' or
             value['recorded_at_source'] != 'python_datetime_utc'):
         fail('strategy_identity_changed')
-    bindings = f.parse(read(path.parent / 'bindings.json'))
-    context = load_w3_context(ROOT / bindings['s3_ref'])
-    if payload(bindings) != payload(context.bindings) or value['bindings_hash'] != f.digest(payload(bindings)):
-        fail('strategy_binding_changed')
-    return context, StrategyReceipt(value)
 
 
 def source_check(path):
@@ -482,7 +487,7 @@ def check_claims(claims):
         fail('unsupported_claim')
 
 
-def validate_s5(context, strategy, calculation):
+def validate_s5(context, strategy, calculation, *, retained_result=None):
     value = calculation.value
     states = {}
     def layer(name, function):
@@ -511,8 +516,8 @@ def validate_s5(context, strategy, calculation):
         if (len(payload(result)) > RESULT_LIMIT or value['result_hash'] != f.digest(payload(result)) or
                 value['strict_row_count'] != result['row_count'] or value['worker']['exitcode'] != 0 or not value['worker']['reaped']):
             fail('result_evidence')
-        directory = Path(value['output_dir'])
-        if f.digest(read(directory / 'result.json')) != value['result_hash']:
+        raw = retained_result if retained_result is not None else read(Path(value['output_dir']) / 'result.json')
+        if f.digest(raw) != value['result_hash']:
             fail('result_bytes_changed')
         if value['read_schema'] != [{'name': n, 'type': 'VARCHAR'} for n in profile.COLUMNS]:
             fail('read_schema')
@@ -548,18 +553,7 @@ def render_report(claims, evidence):
         fail('claim_binding_changed')
     result = value['result']['buckets']
     profile.validate_profile_result(templates.ProfileTemplateId.BEHAVIOURS, [result])
-    lines = ['# W3 local draft', '', 'human_review_state=pending',
-        'Question: behaviour_record_counts / raw_record',
-        'Scope: entire bound file; preserve all raw records; exact text, no trim or case normalization.',
-        'NULL behaviour enters missing; other non-NULL codes enter other.',
-        'S5: execution=pass; metric=pass; boundary=pass.', '', '| bucket | raw record count | evidence |', '|---|---:|---|']
-    for b in BUCKETS:
-        lines.append('| ' + b + ' | ' + str(result[b]) + ' | result.json#/buckets/' + b +
-                     '; calculation-evidence.json#/sql/behaviours |')
-    lines += ['', 'Not orders, payments, unique users, ratios, conversion, dates, effects or causal claims.',
-        'Local draft only. Independent S6 human interpretation and external publication permission remain required.',
-        'Metric evidence: bindings.json#/plan/metric_definition; calculation-evidence.json#/sql/behaviours.']
-    data = ('\n'.join(lines) + '\n').encode()
+    data = report_review.render(directory, value)
     if len(data) > LIMIT:
         fail('document_byte_boundary')
     return data
@@ -663,6 +657,8 @@ def execute_verified_plan(strategy_ref, output_dir):
         hashes['result.json'] = save(directory / 'result.json', result)
         remaining(end)
         evidence = CalculationEvidence({**computation, 'reconciliation': comparison, 'before': before, 'after': after,
+            'report_format': report_review.FORMAT, 'strategy_receipt': strategy.value,
+            'plan_hash': f.digest(payload(context.bindings['plan'])),
             'bindings_hash': f.digest(payload(context.bindings)), 'strategy_hash': f.digest(payload(strategy.value)),
             'strategy_ref': f.relative(Path(strategy_ref)), 'read_contract_hash': context.bindings['read_contract_hash'],
             'result_hash': hashes['result.json'], 'output_dir': str(directory),
@@ -741,7 +737,15 @@ def main(argv=None):
     execute = sub.add_parser('execute')
     execute.add_argument('--strategy', required=True)
     execute.add_argument('--output-dir', required=True)
+    verify = sub.add_parser('verify-report', allow_abbrev=False)
+    verify.add_argument('--run-dir', required=True)
+    verify.add_argument('--bucket', choices=BUCKETS, required=True)
+    # Invalid choices reach the subparser, unknown options reach the parent.
+    argv = sys.argv[1:] if argv is None else list(argv)
+    parser.review_request = verify.review_request = argv[:1] == ['verify-report']
     args = parser.parse_args(argv)
+    if args.command == 'verify-report':
+        return report_review.verify(sys.modules[__name__], args.run_dir, args.bucket)
     try:
         if args.command == 'strategy':
             record_preservation_decision(load_w3_context(S3),

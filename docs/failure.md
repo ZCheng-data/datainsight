@@ -72,6 +72,8 @@
 
 `failure_operation_persisted` 表示操作记录可读取，`failure_terminal_persisted` 表示失败终态已写入。两者均为真时，`failure_evidence_persisted` 才为真。操作记录可能早于故障生成。若正式终态无法写入，`record` 为 `null`，请保留终端诊断。
 
-本次结果只有在[执行终态与六份证据核查](guide.md)一致后才可进入人工审阅。报告、临时文件、单项校验通过或旧操作记录中的完成标记均不能替代正式成功终态。
+按[只读核查步骤](guide.md)对超时目录运行 `verify-report`，会得到 `run_failed`、`failure_reason=execution_deadline` 和 `reviewable=false`。若正式终态缺失、不可读或无效，返回 `unverified`。两种情况均须保留现场，不要将临时文件改名或补写终态。
+
+若返回 `hash_mismatch`，请按 `object` 核对对应文件。若返回 `claim_mismatch` 或 `report_mismatch`，即使清单摘要一致，也需排查分组引用或草稿内容。核查拒绝送审不会修改原执行状态。
 
 [返回首页](../README.md)

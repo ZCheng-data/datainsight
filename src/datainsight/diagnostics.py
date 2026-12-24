@@ -5,7 +5,16 @@ import sys
 
 
 class Parser(argparse.ArgumentParser):
+    review_request = False
+
     def error(self, message):
+        if self.review_request:
+            info = dict(status='not_checked', reason_code='invalid_arguments', step='解析参数',
+                        object='verify-report 核查参数', package_checked=False,
+                        actual='参数缺失或无效，尚未检查执行包',
+                        impact='本次核查未完成，无法据此判定原报告有效性',
+                        next_step='核对 --run-dir 和 --bucket，删除未知参数。可查看 verify-report --help')
+            self.exit(2, json.dumps(info, ensure_ascii=False) + '\n')
         self.exit(2, json.dumps(failure('arguments', 'invalid_arguments', False),
                                 ensure_ascii=False) + '\n')
 
