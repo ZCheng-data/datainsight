@@ -35,7 +35,7 @@ def load_s2_accept(decision_ref):
     diagnosis, payload, manifest = f.load_diagnosis(DIAGNOSIS)
     if diagnosis['request_state'] != 'valid' or diagnosis['capability'] != 'supported':
         f.fail('s2_diagnosis_not_supported')
-    acceptance = f.read_bytes(ACCEPTANCE)
+    acceptance = f.read_acceptance(ACCEPTANCE)
     if '总判定：通过'.encode('utf-8') not in acceptance:
         f.fail('s2_stage_not_accepted')
     files = deepcopy(manifest['files'])

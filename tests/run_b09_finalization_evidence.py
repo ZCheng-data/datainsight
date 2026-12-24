@@ -20,6 +20,8 @@ def save(directory, name, data):
 
 def main():
     run_id = 'b09-finalization-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    if (ROOT / 'docs/acceptance/results' / (run_id + '.md')).exists():
+        raise FileExistsError('output_exists')
     out = p.new_output(ROOT / 'outputs/W1-B' / run_id)
     source_paths = [ROOT / 'src/datainsight/__main__.py', ROOT / 'src/datainsight/profile.py',
         ROOT / 'tests/test_w1b_finalization.py', Path(__file__).absolute()]
@@ -69,7 +71,7 @@ def main():
     save(out, 'runner-command.json', {'argv': [sys.executable, '-B', str(Path(__file__).absolute())],
         'exit_status': status, 'test_exit_status': tested.returncode,
         'fault_injection_status': 'complete' if injection_success else 'not_complete'})
-    result_index = ROOT / 'docs/acceptance/results' / (run_id + '.md')
+    result_index = out / (run_id + '.md')
     text = '# B09 CLI 收尾状态修复执行证据\n\n总判定：未验收，待验收者判定。\n\n'
     text += '- 对应冻结标准：docs/acceptance/W1-B-v1.md（未修改）。\n'
     text += '- 证据根：outputs/W1-B/' + run_id + '。\n'
@@ -95,7 +97,7 @@ def main():
     text += '本批仅 B09 收尾修复；不宣称新增系统隔离、并发攻击防护或业务分析能力。待验收对话复核，再决定是否需要生产重跑。\n'
     with result_index.open('x', encoding='utf-8') as stream:
         stream.write(text)
-    files = sorted(path for path in out.rglob('*') if path.is_file()) + source_paths + [result_index]
+    files = sorted(path for path in out.rglob('*') if path.is_file()) + source_paths
     artifacts = []
     for path in files:
         payload = path.read_bytes()

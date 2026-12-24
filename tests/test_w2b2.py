@@ -727,6 +727,7 @@ class ApprovedPlanGateTests(unittest.TestCase):
                     with ExitStack() as stack:
                         stack.enter_context(patch.object(e, 'REVIEW', review / 's3-review.json'))
                         stack.enter_context(patch.object(e, 'ACCEPTANCE', stage))
+                        stack.enter_context(patch.dict(f.ACCEPTANCE_HASHES, {stage: f.digest(f.read_bytes(stage))}))
                         original_profile_loader = f.load_accepted_profile
                         def profile_loader(profile_ref, acceptance_ref):
                             if profile_ref == f.LEGACY and acceptance_ref == f.ACCEPTANCE:
@@ -776,6 +777,7 @@ class ApprovedPlanGateTests(unittest.TestCase):
                         stream.write('总判定：通过; synthetic only'.encode())
                     setup.enter_context(patch.object(e, 'REVIEW', review / 's3-review.json'))
                     setup.enter_context(patch.object(e, 'ACCEPTANCE', stage))
+                    setup.enter_context(patch.dict(f.ACCEPTANCE_HASHES, {stage: f.digest(f.read_bytes(stage))}))
                     original_loader = f.load_accepted_profile
                     def loader(profile, acceptance):
                         if profile == f.LEGACY and acceptance == f.ACCEPTANCE:
@@ -960,7 +962,24 @@ class L1BudgetTests(MockLedgerTests):
 ACTIVE_BATCH = None
 
 
+def historical_inputs():
+    protected = [f.ROOT / name for name in ('src/datainsight/explanation.py',
+        'src/datainsight/deepseek_call.py', 'src/datainsight/call_budget.py',
+        'src/datainsight/planning.py', 'src/datainsight/planning_methods.py',
+        'src/datainsight/feasibility.py', 'src/datainsight/feasibility_rules.py',
+        'docs/acceptance/W2-B2-v1.md', 'docs/decisions/ADR-003-directory-and-evidence-layout.md',
+        'docs/decisions/ADR-005-approval-responsibility-and-confirmation-time.md',
+        'docs/decisions/ADR-006-W2B2-model-explanation-and-call-gates.md',
+        'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json')]
+    for path in protected:
+        if not f.path_check(path, f.ROOT).is_file():
+            f.fail('historical_input_missing:' + f.relative(path))
+        f.read_bytes(path)
+    return protected
+
+
 def evidence_runner(l1=False):
+    protected = historical_inputs()
     global ACTIVE_BATCH
     environment = f.environment()
     if Path.cwd() != f.ROOT:
@@ -978,14 +997,6 @@ def evidence_runner(l1=False):
         payload = value if type(value) is bytes else f.encoded(value)
         with path.open('xb') as stream:
             stream.write(payload)
-    protected = [f.ROOT / name for name in ('src/datainsight/explanation.py',
-        'src/datainsight/deepseek_call.py', 'src/datainsight/call_budget.py',
-        'src/datainsight/planning.py', 'src/datainsight/planning_methods.py',
-        'src/datainsight/feasibility.py', 'src/datainsight/feasibility_rules.py',
-        'docs/acceptance/W2-B2-v1.md', 'docs/decisions/ADR-003-directory-and-evidence-layout.md',
-        'docs/decisions/ADR-005-approval-responsibility-and-confirmation-time.md',
-        'docs/decisions/ADR-006-W2B2-model-explanation-and-call-gates.md',
-        'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json')]
     def identities():
         return [{'path': f.relative(path), 'sha256': f.digest(f.read_bytes(path))} for path in protected]
     started = f.now()

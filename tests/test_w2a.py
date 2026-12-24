@@ -613,7 +613,20 @@ def bounded_inventory(roots):
     return items
 
 
+def historical_inputs():
+    protected = [f.ROOT / name for name in ('src/datainsight/feasibility.py',
+        'src/datainsight/feasibility_rules.py', 'docs/acceptance/W2-A-v1.md',
+        'docs/decisions/ADR-003-directory-and-evidence-layout.md',
+        'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json')]
+    for path in protected:
+        if not f.path_check(path, f.ROOT).is_file():
+            f.fail('historical_input_missing:' + f.relative(path))
+        f.read_bytes(path)
+    return protected
+
+
 def supplement():
+    protected = historical_inputs()
     global ACTIVE_BATCH
     env = f.environment()
     if Path.cwd() != f.ROOT:
@@ -631,10 +644,6 @@ def supplement():
             old_roots.append((path, 'historical_profile_diagnosis'))
         elif path.name == 's2-accept-3178ad8b677e49edb91de623be0c3905':
             old_roots.append((path, 'real_s2_decision'))
-    protected = [f.ROOT / name for name in ('src/datainsight/feasibility.py',
-        'src/datainsight/feasibility_rules.py', 'docs/acceptance/W2-A-v1.md',
-        'docs/decisions/ADR-003-directory-and-evidence-layout.md',
-        'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json')]
     def protection():
         return bounded_inventory(old_roots) + [
             {'path': f.relative(p), 'sha256': f.digest(f.read_bytes(p)), 'category': 'protected_source'}

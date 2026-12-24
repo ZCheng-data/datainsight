@@ -332,7 +332,9 @@ def calculate(bindings, receipt, source_path):
     if bindings['plan']['metric_definition'] != methods.definition():
         fail('worker_metric_invalid')
     for item in bindings['files']:
-        if f.digest(read(ROOT / item['path'])) != item['sha256']:
+        path = ROOT / item['path']
+        data = f.read_acceptance(path) if path in (f.ACCEPTANCE, p.ACCEPTANCE) else read(path)
+        if f.digest(data) != item['sha256']:
             fail('worker_binding_changed')
     if str(source_path) != bindings['source_path']:
         fail('worker_source_invalid')

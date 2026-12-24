@@ -131,6 +131,39 @@ def read_bytes(p, root=ROOT):
     return payload
 
 
+# Keys are historical logical paths. Physical storage never enters a manifest.
+ARCHIVE = ROOT / 'outputs/_local/acceptance'
+ACCEPTANCE_HASHES = {
+    ACCEPTANCE:
+        '020bc65966a40368151f0258814f670e88fd96397df08857b98e00a20b396839',
+    ROOT / 'docs/acceptance/results/W2-A-final-review-v2.md':
+        '17b44bf5620fd2d7701c5b8e5a29ede425fe1507abbc35d34f2a883f35c888e5',
+    ROOT / 'docs/acceptance/results/W2-B1-final-review-v2.md':
+        '8dfb186d31878f8bbd6d9221674cd310cc7a3f43cb955bc8b87b3263f9e1d6b8',
+}
+
+
+def read_acceptance(logical):
+    if logical not in ACCEPTANCE_HASHES:
+        fail('acceptance_path_not_allowed')
+    data = None
+    for path in (logical, ARCHIVE / logical.name):
+        path_check(path, ROOT)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        current = read_bytes(path)
+        if data is not None and current != data:
+            fail('acceptance_conflict')
+        data = current
+    if data is None:
+        fail('acceptance_missing')
+    if digest(data) != ACCEPTANCE_HASHES[logical]:
+        fail('acceptance_identity_changed')
+    return data
+
+
 def parse(payload):
     def pairs(items):
         result = {}
@@ -204,7 +237,7 @@ def load_accepted_profile(profile_ref, acceptance_ref):
             fail('unsupported_profile_source')
     manifest = []
     def load(path, json_file=True):
-        payload = read_bytes(path)
+        payload = read_acceptance(path) if legacy and path == acceptance_path else read_bytes(path)
         manifest.append({'path': relative(path), 'sha256': digest(payload)})
         return parse(payload) if json_file else payload
     acceptance = load(acceptance_path, not legacy)
@@ -224,7 +257,6 @@ def load_accepted_profile(profile_ref, acceptance_ref):
         if (profile['status'] != 'success' or profile['dataset_version'] != BASELINE
                 or BASELINE.encode('ascii') not in acceptance):
             fail('legacy_acceptance_mismatch')
-        # This exact local document is the authority; not an independent hash anchor.
         load(profile_path.parent.parent / 'production-commands.json')
         basis = 'accepted_legacy_production'
     else:
@@ -359,7 +391,8 @@ def manifest_check(manifest):
             path_check(candidate, FIXTURE)
             if candidate.suffix != '.json':
                 fail('manifest_path_not_allowed')
-        if digest(read_bytes(candidate)) != item['sha256']:
+        data = read_acceptance(candidate) if candidate == ACCEPTANCE else read_bytes(candidate)
+        if digest(data) != item['sha256']:
             fail('input_changed')
 
 

@@ -58,6 +58,7 @@ def setup_chain(root, source, output):
     stack.enter_context(patch.object(p, 'S2', receipt_dir / 'decision.json'))
     stack.enter_context(patch.object(p, 'DIAGNOSIS', diagnosis_dir / 'diagnosis.json'))
     stack.enter_context(patch.object(p, 'ACCEPTANCE', acceptance))
+    stack.enter_context(patch.dict(f.ACCEPTANCE_HASHES, {acceptance: f.digest(f.read_bytes(acceptance))}))
     context = p.load_s2_accept(p.S2)
     candidates = p.OUTPUT / 'candidates'
     candidates.mkdir()
@@ -98,6 +99,7 @@ def fixture_worker(send, strategy_ref, bindings_hash, strategy_hash, seconds):
                 (p, 'ACCEPTANCE', upstream.parent / 'synthetic-acceptance.json'),
                 (a, 'S3', review), (a, 'SOURCE', source), (a, 'OUTPUT', strategy_path.parent.parent)):
             stack.enter_context(patch.object(obj, key, value))
+        stack.enter_context(patch.dict(f.ACCEPTANCE_HASHES, {p.ACCEPTANCE: f.digest(f.read_bytes(p.ACCEPTANCE))}))
         a._worker(send, strategy_ref, bindings_hash, strategy_hash, seconds)
 
 
@@ -139,8 +141,9 @@ def run(batch):
     out = a.ROOT / 'outputs/W3' / ('offline-' + batch)
     root = a.ROOT / 'outputs/_scratch' / batch
     fixtures = a.ROOT / 'tests/fixtures/w3' / batch
-    document = a.ROOT / 'docs/acceptance/results' / (batch + '.md')
-    for target in (out, root, fixtures, document):
+    legacy_document = a.ROOT / 'docs/acceptance/results' / (batch + '.md')
+    document = out / (batch + '.md')
+    for target in (out, root, fixtures, legacy_document, document):
         f.path_check(target, a.ROOT)
         if target.exists():
             raise ValueError('output_exists')
@@ -253,8 +256,8 @@ def run(batch):
     text += '\n实际未闭合项：\n' + '\n'.join('- ' + item for item in result['unmet']) + '\n'
     text += '\n详见case-results.json实际expected／actual；结果不由runner返回值单独认证。\n'
     put(document, text.encode())
-    index = a.ROOT / 'docs/acceptance/results/INDEX.md'
-    with index.open('a', encoding='utf-8') as stream:
+    index = out / 'INDEX.md'
+    with index.open('x', encoding='utf-8') as stream:
         stream.write('\n## W3离线执行 ' + batch + '\n\n[' + batch + '](' + batch + '.md)：不完整；未验收，待规划／验收方判定。真实门未启动。\n')
     print(json.dumps(result))
     return 1
@@ -575,8 +578,9 @@ def run_r3(batch):
     out = a.ROOT / 'outputs/W3' / ('offline-' + batch)
     root = a.ROOT / 'outputs/_scratch' / batch
     fixtures = a.ROOT / 'tests/fixtures/w3' / batch
-    document = a.ROOT / 'docs/acceptance/results' / (batch + '.md')
-    for path in (out, root, fixtures, document):
+    legacy_document = a.ROOT / 'docs/acceptance/results' / (batch + '.md')
+    document = out / (batch + '.md')
+    for path in (out, root, fixtures, legacy_document, document):
         f.path_check(path, a.ROOT)
         if path.exists():
             raise ValueError('output_exists')
@@ -827,7 +831,7 @@ def run_r3(batch):
         'No model/network/credential action requested; existing R2 evidence and unchanged paths inherited.',
         'recorded_at from operation.json: Python UTC tool time; development tokens/cost unknown.']
     put(document, ('\n'.join(lines) + '\n').encode())
-    with (a.ROOT / 'docs/acceptance/results/INDEX.md').open('a', encoding='utf-8') as stream:
+    with (out / 'INDEX.md').open('x', encoding='utf-8') as stream:
         stream.write('\n## W3 R3离线执行\n\n[w3-e3o-r3-a](w3-e3o-r3-a.md)：' + result['offline_test_status'] +
                      '（仅本批合成测试）；未验收，待high判定；真实门未启动。\n')
     print(json.dumps(result))

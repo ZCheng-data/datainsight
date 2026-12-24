@@ -187,6 +187,7 @@ class PlanningChainTests(unittest.TestCase):
             stack.enter_context(patch.object(p, 'S2', receipt_dir / 'decision.json'))
             stack.enter_context(patch.object(p, 'DIAGNOSIS', diagnosis_dir / 'diagnosis.json'))
             stack.enter_context(patch.object(p, 'ACCEPTANCE', acceptance))
+            stack.enter_context(patch.dict(f.ACCEPTANCE_HASHES, {acceptance: f.digest(f.read_bytes(acceptance))}))
             return {'root': root, 'package': package, 'diagnosis_dir': diagnosis_dir,
                     'receipt_dir': receipt_dir, 'prefix': prefix}, stack.pop_all()
 
@@ -611,7 +612,23 @@ class PlanningChainTests(unittest.TestCase):
 ACTIVE_BATCH = None
 
 
+def historical_inputs():
+    protected_paths = [f.ROOT / name for name in ('src/datainsight/feasibility.py',
+        'src/datainsight/feasibility_rules.py', 'src/datainsight/planning.py',
+        'src/datainsight/planning_methods.py', 'docs/acceptance/W2-B1-v1.md',
+        'docs/decisions/ADR-003-directory-and-evidence-layout.md',
+        'docs/decisions/ADR-004-W2B-candidate-and-review-boundary.md',
+        'docs/decisions/ADR-005-approval-responsibility-and-confirmation-time.md',
+        'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json')]
+    for path in protected_paths:
+        if not f.path_check(path, f.ROOT).is_file():
+            f.fail('historical_input_missing:' + f.relative(path))
+        f.read_bytes(path)
+    return protected_paths
+
+
 def evidence_runner(supplement=False):
+    protected_paths = historical_inputs()
     global ACTIVE_BATCH
     env = f.environment()
     if Path.cwd() != f.ROOT:
@@ -620,13 +637,6 @@ def evidence_runner(supplement=False):
     ACTIVE_BATCH = batch
     os.environ['W2B1_TEST_RUN'] = str(batch)
     started = f.now()
-    protected_paths = [f.ROOT / name for name in ('src/datainsight/feasibility.py',
-        'src/datainsight/feasibility_rules.py', 'src/datainsight/planning.py',
-        'src/datainsight/planning_methods.py', 'docs/acceptance/W2-B1-v1.md',
-        'docs/decisions/ADR-003-directory-and-evidence-layout.md',
-        'docs/decisions/ADR-004-W2B-candidate-and-review-boundary.md',
-        'docs/decisions/ADR-005-approval-responsibility-and-confirmation-time.md',
-        'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json')]
     def protection():
         return [{'path': f.relative(path), 'sha256': f.digest(f.read_bytes(path))} for path in protected_paths]
     before = protection()

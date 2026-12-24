@@ -36,7 +36,7 @@ def load_approved_plan(review_ref):
     if (len(chosen) != 1 or chosen[0]['method_id'] != methods.METHOD
             or chosen[0]['metric_definition_hash'] != receipt['metric_definition_hash']):
         f.fail('approved_plan_selection_mismatch')
-    acceptance = f.read_bytes(ACCEPTANCE)
+    acceptance = f.read_acceptance(ACCEPTANCE)
     if '总判定：通过'.encode() not in acceptance:
         f.fail('planning_stage_not_accepted')
     snapshot = f.load_accepted_profile(f.LEGACY, f.ACCEPTANCE)
