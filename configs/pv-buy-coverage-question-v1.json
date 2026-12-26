@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0",
+  "question_id": "pv-buy-coverage",
+  "question_version": "v1",
+  "intent": "pv_buy_identifier_coverage",
+  "requested_unit": "identifier"
+}

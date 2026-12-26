@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PAGES = ('README.md', 'docs/counts.md', 'docs/failure.md', 'docs/guide.md')
 MODULES = ('__init__', '__main__', 'analysis', 'call_budget', 'deepseek_call', 'diagnostics',
            'explanation', 'feasibility', 'feasibility_rules', 'inspection', 'planning',
-           'planning_methods', 'profile', 'profile_templates', 'report_review')
+           'planning_methods', 'profile', 'profile_templates', 'report_review', 'coverage_method',
+           'coverage_execution', 'coverage_review', 'coverage_registration')
 CASES = ('test_w2a', 'test_w2b1', 'test_w2b2', 'test_w3', 'run_b09_finalization_evidence',
          'test_public_evidence', 'test_diagnostics', 'test_report')
 A1 = b"""1,11,3,pv,100
@@ -46,7 +47,48 @@ def put(path, data):
         stream.write(data if isinstance(data, bytes) else json.dumps(data, indent=2).encode())
 
 
-def assemble(batch, module='test_public_evidence'):
+BATCH = 'coverage-demo'
+HOST = Path(sys.prefix).parent
+PUBLIC_BATCHES = tuple('public-evidence-v1-' + suffix for suffix in 'abc')
+SUITES = {
+    BATCH: 'test_coverage_preflight',
+    **dict.fromkeys(PUBLIC_BATCHES, 'test_public_evidence'),
+    **{'diagnostics-v1-' + s: 'test_diagnostics' for s in 'abc'},
+    **{'report-fix-v1-' + s: 'test_report' for s in 'abc'},
+}
+
+
+def environment():
+    import duckdb
+    import tempfile
+    if not __debug__ or os.name!='nt' or Path.cwd()!=ROOT or not sys.dont_write_bytecode:
+        raise RuntimeError('Windows project root and assertions required')
+    assert sys.version_info[:3]==(3,12,9) and duckdb.__version__=='1.4.1'
+    assert Path(sys.executable)==HOST/'.venv/Scripts/python.exe'
+    assert Path(duckdb.__file__).is_relative_to(HOST/'.venv')
+    assert os.environ['PYTHONDONTWRITEBYTECODE']=='1'
+    assert os.environ['PYTHONPATH']==os.pathsep.join(str(ROOT/n) for n in ('src','tests'))
+    temp = HOST/'.cache/tmp'
+    assert all(Path(os.environ[k])==temp for k in ('TEMP','TMP','TMPDIR'))
+    assert Path(tempfile.gettempdir())==temp
+    modules = {k:v.__file__ for k,v in sys.modules.items()
+               if k.startswith(('datainsight','test_coverage_', 'test_public_evidence'))
+               or k in ('__main__','test_diagnostics','test_report')}
+    assert all(Path(path).is_relative_to(ROOT/'src') or Path(path).is_relative_to(ROOT/'tests')
+               for path in modules.values())
+    return dict(root=str(ROOT),executable=sys.executable,python=sys.version,duckdb=duckdb.__version__,
+                dependency=duckdb.__file__,modules=modules,temp=str(temp),pythonpath=os.environ['PYTHONPATH'])
+
+
+def assemble(batch, module=None):
+    # A batch selects one fixed suite. The two existing callers also name it.
+    expected = SUITES.get(batch)
+    if expected is None or (module is not None and module != expected):
+        raise ValueError('invalid_suite_or_batch')
+    if module is None and batch != BATCH and batch not in PUBLIC_BATCHES:
+        raise ValueError('suite_required')
+    module = expected
+    runtime = environment()
     from datainsight.feasibility import path_check
     out = ROOT / 'outputs' / batch
     tree = ROOT / 'outputs/_scratch' / batch
@@ -56,6 +98,10 @@ def assemble(batch, module='test_public_evidence'):
     out.mkdir(parents=True)
     tree.mkdir(parents=True)
     names = [*PAGES, 'configs/w1b-read-contract-v1.json', 'configs/w2a-question-v1.json']
+    if batch == BATCH:
+        names.append('configs/pv-buy-coverage-question-v1.json')
+        names.extend('tests/test_coverage_' + name + '.py' for name in
+                     ('planning','execution','registration','admission','readiness','preflight'))
     names.extend('src/datainsight/' + n + '.py' for n in MODULES)
     names.extend('tests/' + n + '.py' for n in CASES)
     hashes = {}
@@ -67,10 +113,10 @@ def assemble(batch, module='test_public_evidence'):
     put(out / 'inventory.json', hashes)
     put(tree / 'inventory.json', hashes)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(tree / d) for d in ('src', 'tests')))
+    command = [sys.executable, '-B', '-m', module, '--batch', batch, '--isolated']
+    put(out / 'assembly.json', dict(environment=runtime, command=command))
     with (out / 'run.log').open('xb') as log:
-        code = subprocess.call([sys.executable, '-B', '-m', module,
-                                '--batch', batch, '--isolated'], cwd=tree, env=env,
-                               stdout=log, stderr=subprocess.STDOUT)
+        code = subprocess.call(command, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT)
     put(out / 'exit.json', dict(exit_status=code, tree=str(tree)))
     return code
 
@@ -83,8 +129,8 @@ def guard(event, args):
         if path.suffix.lower() == '.csv' and path not in {
                 ROOT / 'tests/fixtures/w3' / ROOT.name / n for n in ('a1.csv', 'bad.csv', 'contrast.csv')}:
             raise PermissionError('unexpected_csv')
-        project = ROOT.parents[2]
-        if path.is_relative_to(project) and not any(path.is_relative_to(p) for p in
+        project = HOST
+        if (path.is_relative_to(project) or path.is_relative_to(ROOT.parents[2])) and not any(path.is_relative_to(p) for p in
                 (ROOT, project / '.venv', project / '.cache/tmp')):
             raise PermissionError('outside_simulation')
 
@@ -219,6 +265,8 @@ def check_execution(directory, data_bytes=A1, expected=EXPECTED):
 
 
 def regression():
+    if ROOT.name != BATCH:
+        put(ROOT / 'runtime.json', environment())
     sys.addaudithook(guard)
     import test_w2a, test_w2b1, test_w2b2, test_w3, run_b09_finalization_evidence
     from datainsight import analysis as a, feasibility as f, planning as p, explanation as e
@@ -341,11 +389,9 @@ def regression():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--batch', required=True, choices=['public-evidence-v1-' + suffix for suffix in 'abc'])
+    parser.add_argument('--batch', required=True, choices=PUBLIC_BATCHES)
     parser.add_argument('--isolated', action='store_true')
     args = parser.parse_args()
-    if not __debug__ or Path.cwd() != ROOT or os.name != 'nt':
-        raise RuntimeError('windows_project_root_and_assertions_required')
     if args.isolated:
         if ROOT.parts[-3:] != ('outputs', '_scratch', args.batch):
             raise RuntimeError('isolated_tree_required')

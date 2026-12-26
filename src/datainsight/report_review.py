@@ -200,7 +200,7 @@ def reject(code, obj, status='unverified', **details):
     return 1
 
 
-def verify(a, raw, bucket):
+def verify(a, raw, bucket, metric=None):
     # Keep the diagnostic at the check that failed. Never echo untrusted values.
     code, obj = 'wrong_target', '执行目录'
     try:
@@ -251,7 +251,7 @@ def verify(a, raw, bucket):
                 docs[obj] = f.parse(snapshot[obj])
         b, e, result = docs['bindings.json'], docs[CALC], docs['result.json']
         code, obj = 'unsupported_format', CALC + '#/report_format'
-        require(e.get('report_format') == FORMAT)
+        require(e.get('report_format') == (a.cr.format_for(b) if metric else FORMAT))
         code, obj = 'operation_mismatch', 'operation.json'
         op = docs[obj]
         f.timestamp(op['recorded_at'])
@@ -260,6 +260,8 @@ def verify(a, raw, bucket):
                 and op['human_review_state'] == 'pending' and op['network'] == 'not_requested'
                 and op['model_usage'] == 'not_applicable' and op['python_version'] == e['python_version']
                 and op['duckdb_version'] == e['duckdb_version'])
+        if metric:
+            return a.cr.verify(a, directory, metric, docs, snapshot)
         code, obj = 'execution_mismatch', CALC
         require(e['output_dir'] == str(directory) and e['query_count'] == 5
                 and f.encoded(e['worker']) == f.encoded(dict(exitcode=0, reaped=True, terminated=False)))

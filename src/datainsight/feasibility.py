@@ -1,6 +1,8 @@
 """Offline W2-A adapter and independent CLI; input files never grant access."""
 from . import diagnostics as diag_ui
 from datetime import datetime, timezone
+from contextvars import ContextVar
+from functools import wraps
 import hashlib
 import json
 import math
@@ -11,6 +13,7 @@ import stat
 import sys
 import tempfile
 from . import feasibility_rules as rules_module
+from . import coverage_method as coverage
 
 ROOT = Path(__file__).absolute().parents[2]
 LEGACY = ROOT / 'outputs/W1-B/final-20261009T061339601505Z/production/profile.json'
@@ -122,15 +125,50 @@ def relative(p):
     return p.relative_to(ROOT).as_posix()
 
 
-def read_bytes(p, root=ROOT):
+_observed = ContextVar('verification_digests', default=None)
+
+
+def consistent_reads(operation):
+    """Reject mixed generations during one reconstruction. Never serve cached data."""
+    @wraps(operation)
+    def checked(*args, **kwargs):
+        if _observed.get() is not None:
+            return operation(*args, **kwargs)
+        token = _observed.set({})
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            _observed.reset(token)
+    return checked
+
+
+def observed(path, data):
+    seen = _observed.get()
+    if seen is not None:
+        current = digest(data)
+        if seen.setdefault(path, current) != current:
+            fail('verification_input_changed')
+    return data
+
+
+def read_bytes(p, root=ROOT, *, coverage_profile=False):
     p = path_check(p, root)
-    if not p.is_file() or p.stat().st_size > LIMIT:
-        fail('file_missing_or_size_boundary')
+    def boundary(reason, missing=False):
+        if coverage_profile and p.name in (*RECONSTRUCTED, 'profile.json'):
+            fail(reason, object=p.name, expected=f'文件存在且不超过 {LIMIT} 字节',
+                 actual='未找到所需画像文件' if missing else f'画像文件超过 {LIMIT} 字节上限',
+                 next_step='保留原件，核对画像生成版本、文件是否齐全及文件大小限制')
+        fail(reason)
+
+    if not p.is_file():
+        boundary('file_missing_or_size_boundary', missing=True)
+    if p.stat().st_size > LIMIT:
+        boundary('file_missing_or_size_boundary')
     with p.open('rb') as stream:
         payload = stream.read(LIMIT + 1)
     if len(payload) > LIMIT:
-        fail('file_size_boundary')
-    return payload
+        boundary('file_size_boundary')
+    return observed(p, payload)
 
 
 # Keys are historical logical paths. Physical storage never enters a manifest.
@@ -211,9 +249,51 @@ def result_check(metric, rows):
                 fail('timestamp_result')
 
 
+def run_file(path, root, name):
+    path = path_check(path, root)
+    if path.parent.parent != root or path.name != name:
+        fail('invalid_stage_path')
+    identifier(path.parent.name)
+    if path.parent.is_reserved() or path.parent.name.endswith('.'):
+        fail('invalid_stage_path')
+    return path
+
+
+def stored_run(ref, root, name):
+    text(ref)
+    path = ROOT / ref
+    if not path.is_relative_to(root) or relative(path) != ref:
+        fail('invalid_stage_path')
+    return run_file(path, root, name)
+
+
+def stage_hashes(directory, command):
+    primary = {'diagnose': ('diagnosis.json',), 'decide': ('decision.json',),
+               'candidates': ('candidate-plans.json', 'accepted-context.json'), 'review': ('s3-review.json',)}
+    return {name: digest(read_bytes(directory / name)) for name in (*primary[command], *REQUIRED)}
+
+
+def check_stage_hashes(terminal, directory, command, required):
+    if required or 'content_hashes' in terminal:
+        if terminal.get('content_hashes') != stage_hashes(directory, command):
+            fail('coverage_stage_changed')
+        cli = parse(read_bytes(directory / 'cli-command.json'))
+        args = cli['argv'][3:] if command in ('diagnose', 'decide') else cli['main_argv']
+        if not args or args[0] != command:
+            fail('coverage_stage_changed')
+
+
+def check_choice(directory, value, keys):
+    cli = parse(read_bytes(directory / 'cli-command.json'))
+    if encoded(cli.get('decision_spec')) != encoded({key: value[key] for key in keys}):
+        fail('coverage_choice_changed')
+
+
 def final_check(directory, command=None):
     terminal = parse(read_bytes(directory / 'final-status.json'))
     keys = ('run_id', 'command', 'status', 'exit_status', 'completed_at', 'required_evidence_refs')
+    if command in ('diagnose', 'decide') and 'content_hashes' in terminal:
+        keys = (*keys, 'content_hashes')
     exact(terminal, keys if command == 'profile' else ('schema_version', *keys))
     if (terminal.get('schema_version', '1.0') != '1.0' or terminal['run_id'] != directory.name
             or terminal['status'] != 'success' or type(terminal['exit_status']) is not int
@@ -228,7 +308,32 @@ def final_check(directory, command=None):
     return terminal
 
 
-def load_accepted_profile(profile_ref, acceptance_ref):
+def check_coverage_source(metric, evidence, source_id):
+    """Compare declarations as text only. Never resolve or open a recorded source."""
+    from .profile import PRODUCTION
+    if evidence.get('source_id') != source_id:
+        fail('coverage_source_id', object=metric + ' 画像 source_id')
+    if evidence.get('source_path') != str(PRODUCTION):
+        fail('coverage_source_path', object=metric + ' 画像 source_path')
+    if evidence.get('parameters') != [evidence['source_path']]:
+        fail('coverage_parameters', object=metric + ' 画像 parameters')
+
+
+RECONSTRUCTED = ('fingerprints.json',) + tuple(
+    metric + suffix for metric in ('summary', 'columns', 'behaviours')
+    for suffix in ('-evidence.json', '-result.json'))
+
+
+def check_reconstruction(objects):
+    """S5 re-encodes exactly these objects before comparing their original hashes."""
+    if sorted(name for name, _, _ in objects) != sorted(RECONSTRUCTED):
+        fail('coverage_profile_missing')
+    for name, original, value in objects:
+        if original != encoded(value):
+            fail('coverage_profile_encoding', object=name)
+
+
+def load_accepted_profile(profile_ref, acceptance_ref, *, for_coverage=False):
     profile_path = path_check(profile_ref, ROOT)
     acceptance_path = path_check(acceptance_ref, ROOT)
     legacy = profile_path == LEGACY and acceptance_path == ACCEPTANCE
@@ -239,10 +344,25 @@ def load_accepted_profile(profile_ref, acceptance_ref):
         if acceptance_path != profile_path.parent / 'fixture-acceptance.json':
             fail('unsupported_profile_source')
     manifest = []
+    retained = []
+    def profile_bytes(path):
+        return read_bytes(path, coverage_profile=True) if for_coverage else read_bytes(path)
+
+    def profile_json(path, payload):
+        try:
+            return parse(payload)
+        except BoundaryError as error:
+            if for_coverage:
+                error.details.setdefault('object', path.name)
+            raise
+
     def load(path, json_file=True):
-        payload = read_acceptance(path) if legacy and path == acceptance_path else read_bytes(path)
+        payload = read_acceptance(path) if legacy and path == acceptance_path else profile_bytes(path)
         manifest.append({'path': relative(path), 'sha256': digest(payload)})
-        return parse(payload) if json_file else payload
+        value = profile_json(path, payload) if json_file else payload
+        if for_coverage and path.name == 'fingerprints.json':
+            retained.append((path.name, payload, value))
+        return value
     acceptance = load(acceptance_path, not legacy)
     profile = load(profile_path)
     exact(profile, PROFILE_KEYS)
@@ -261,10 +381,21 @@ def load_accepted_profile(profile_ref, acceptance_ref):
         fail('reading_schema')
     if type(profile['limitations']) is not list or not all(type(v) is str for v in profile['limitations']):
         fail('profile_limitations')
+    if for_coverage and isinstance(profile['metrics'], dict):
+        for name in ('summary', 'columns', 'behaviours'):
+            if name not in profile['metrics']:
+                fail('coverage_profile_missing', object=name + ' 画像指标')
     exact(profile['metrics'], FIELDS)
     if legacy:
-        if (profile['status'] != 'success' or profile['dataset_version'] != BASELINE
-                or BASELINE.encode('ascii') not in acceptance):
+        if profile['status'] != 'success':
+            if for_coverage:
+                fail('legacy_acceptance_mismatch', object='profile.json', expected='历史画像状态为成功',
+                     actual='画像状态不符合历史验收要求', next_step='保留原件，核对画像生成版本及验收依据中的成功状态')
+            fail('legacy_acceptance_mismatch')
+        if profile['dataset_version'] != BASELINE or BASELINE.encode('ascii') not in acceptance:
+            if for_coverage:
+                fail('legacy_acceptance_mismatch', object='profile.json', expected='数据版本与固定版本及验收依据一致',
+                     actual='画像数据版本与验收依据不符', next_step='保留原件，核对画像生成版本及验收依据中的数据版本')
             fail('legacy_acceptance_mismatch')
         load(profile_path.parent.parent / 'production-commands.json')
         basis = 'accepted_legacy_production'
@@ -291,8 +422,23 @@ def load_accepted_profile(profile_ref, acceptance_ref):
         fail('read_contract_mismatch')
     refs = {}
     for metric in FIELDS:
-        evidence = load(profile_path.parent / (metric + '-evidence.json'))
-        exact(evidence, EVIDENCE_KEYS)
+        required_for_coverage = for_coverage and metric in ('summary', 'columns', 'behaviours')
+        if required_for_coverage:
+            for suffix in ('-evidence.json', '-result.json'):
+                if not path_check(profile_path.parent / (metric + suffix), ROOT).is_file():
+                    fail('coverage_profile_missing', object=metric + suffix)
+        evidence_path = profile_path.parent / (metric + '-evidence.json')
+        evidence_bytes = profile_bytes(evidence_path)
+        manifest.append({'path': relative(evidence_path), 'sha256': digest(evidence_bytes)})
+        evidence = profile_json(evidence_path, evidence_bytes)
+        if required_for_coverage and isinstance(evidence, dict):
+            check_coverage_source(metric, evidence, contract['source_id'])
+        try:
+            exact(evidence, EVIDENCE_KEYS)
+        except BoundaryError as error:
+            if required_for_coverage:
+                error.details['object'] = evidence_path.name
+            raise
         item = profile['metrics'][metric]
         exact(item, ('evidence_id', 'result_ref', 'values'))
         for key in ('sql', 'source_id', 'source_path', 'python_version', 'duckdb_version'):
@@ -319,32 +465,64 @@ def load_accepted_profile(profile_ref, acceptance_ref):
                 or evidence['result_ref'] != metric + '-result.json'
                 or item['result_ref'] != evidence['result_ref']
                 or item['evidence_id'] != evidence['evidence_id']):
-            fail('evidence_reference_mismatch')
+            fail('evidence_reference_mismatch', **({'object': evidence_path.name} if required_for_coverage else {}))
+        if required_for_coverage:
+            from . import profile_templates as templates
+            template = templates.ProfileTemplateId(metric)
+            if (evidence['sql'] != templates.build_template(template) or
+                    evidence['template_sha256'] != templates.template_hash(template)):
+                fail('coverage_template_mismatch', object=metric + ' 固定模板')
         result_path = profile_path.parent / (metric + '-result.json')
-        payload = read_bytes(result_path)
+        payload = profile_bytes(result_path)
         manifest.append({'path': relative(result_path), 'sha256': digest(payload)})
-        rows = parse(payload)
-        result_check(metric, rows)
+        rows = profile_json(result_path, payload)
+        try:
+            result_check(metric, rows)
+        except BoundaryError as error:
+            if required_for_coverage:
+                error.details['object'] = result_path.name
+            raise
         if digest(payload) != evidence['result_sha256'] or encoded(rows) != encoded(item['values']):
-            fail('result_hash_or_values_mismatch')
+            fail('result_hash_or_values_mismatch', **({'object': result_path.name} if required_for_coverage else {}))
+        if required_for_coverage:
+            retained.extend(((evidence_path.name, evidence_bytes, evidence), (result_path.name, payload, rows)))
         refs[metric] = {'evidence_ref': relative(profile_path.parent / (metric + '-evidence.json')),
                         'result_ref': relative(result_path), 'result_sha256': digest(payload), 'values': rows}
     fingerprints = load(profile_path.parent / 'fingerprints.json')
-    exact(fingerprints, ('before', 'after', 'consistent'))
+    def fingerprint_fields(value, keys):
+        try:
+            exact(value, keys)
+        except BoundaryError as error:
+            if for_coverage:
+                error.details.update(object='fingerprints.json', expected='完整的前后指纹字段和一致性标记',
+                                     actual='指纹字段结构不匹配', next_step='保留原件，核对画像生成版本及指纹文件格式')
+            raise
+
+    def fingerprint_failure(reason, actual):
+        if for_coverage:
+            fail(reason, object='fingerprints.json', expected='前后指纹一致且匹配验收版本', actual=actual,
+                 next_step='保留原件，核对画像生成版本、前后指纹及验收依据')
+        fail(reason)
+
+    fingerprint_fields(fingerprints, ('before', 'after', 'consistent'))
     if fingerprints['consistent'] is not True:
-        fail('inconsistent_fingerprints')
+        fingerprint_failure('inconsistent_fingerprints', '画像前后指纹的一致性检查未通过')
     for phase in ('before', 'after'):
         fp = fingerprints[phase]
-        exact(fp, ('algorithm', 'bytes_read', 'elapsed_seconds', 'ended_at', 'evidence_ref', 'sha256', 'started_at'))
+        fingerprint_fields(fp, ('algorithm', 'bytes_read', 'elapsed_seconds', 'ended_at', 'evidence_ref', 'sha256', 'started_at'))
         if (fp['algorithm'] != 'SHA-256' or fp['evidence_ref'] != 'fingerprints.json'
                 or fp['sha256'] != profile['dataset_version'] or type(fp['bytes_read']) is not int
                 or fp['bytes_read'] < 0 or type(fp['elapsed_seconds']) not in (int, float)
                 or not math.isfinite(fp['elapsed_seconds']) or fp['elapsed_seconds'] < 0):
-            fail('fingerprint_mismatch')
+            fingerprint_failure('fingerprint_mismatch', '指纹内容或版本不符合要求')
         timestamp(fp['started_at'])
         timestamp(fp['ended_at'])
     if fingerprints['before']['bytes_read'] != fingerprints['after']['bytes_read']:
-        fail('fingerprint_size_mismatch')
+        fingerprint_failure('fingerprint_size_mismatch', '前后指纹记录的读取字节数不一致')
+    if for_coverage:
+        from . import coverage_registration as registration
+        if registration.local() or registration.active():
+            check_reconstruction(retained)
     return {'schema_version': '1.0', 'dataset_version': profile['dataset_version'],
             'profile_identity': {'profile_ref': relative(profile_path), 'run_id': profile['run_id'],
                                  'acceptance_ref': relative(acceptance_path)},
@@ -366,9 +544,48 @@ def question_check(question):
         fail('invalid_requested_unit')
 
 
+def read_question(path, *, allow_fixture=False):
+    if path not in (ROOT / 'configs/w2a-question-v1.json', ROOT / coverage.QUESTION):
+        if not allow_fixture:
+            fail('question_path_not_allowed')
+        path_check(path, FIXTURE)
+        if path.suffix != '.json':
+            fail('question_path_not_allowed')
+    payload = read_bytes(path)
+    question = parse(payload)
+    question_check(question)
+    if path == ROOT / coverage.QUESTION:
+        if question != coverage.SPEC:
+            fail('coverage_question_invalid')
+    elif question is None or question['intent'] == coverage.SPEC['intent']:
+        fail('coverage_question_invalid')
+    return question, digest(payload)
+
+
+def question_rules(ref):
+    return coverage.rules() if ref == coverage.QUESTION else rules_module.registered_rules()
+
+
 def diagnose(question, profile, rules):
     question_check(question)
-    result = rules_module.evaluate(question, profile, rules)
+    if rules.get('ruleset_id') == coverage.RULES:
+        if rules != coverage.rules() or question != coverage.SPEC:
+            fail('coverage_question_invalid')
+        result = coverage.evaluate(profile, fail)
+        from . import coverage_registration as registration
+        if registration.local():
+            registration.select(coverage.QUESTION)
+            if (rules['ruleset_hash'] != registration.SPEC['rule_v1']
+                    or profile['read_contract_sha256'] != registration.SPEC['contract_v1']):
+                fail('registration_basis_mismatch')
+            result['limitations'] = coverage.LIMITS[:3]+[registration.LOCAL_NOTICE]
+        elif registration.active():
+            from .profile import PRODUCTION
+            if PRODUCTION != registration.REHEARSAL[2]:
+                fail('coverage_source_path')
+            result['limitations'] = coverage.LIMITS[:3]+[registration.NOTICE]
+    else:
+        result = rules_module.evaluate(question, profile, rules)
     return {'schema_version': '1.0', 'run_id': 'unpublished', 'stage': 'S2',
             'status': 'computed_pending_finalization', 'question_ref': None, 'question_hash': None,
             'question_version': question['question_version'] if question else None,
@@ -392,7 +609,7 @@ def manifest_check(manifest):
         candidate = ROOT / item['path']
         # Saved manifests cannot authorize paths: only fixed inputs/fixture/our question.
         allowed = {ACCEPTANCE, CONTRACT, LEGACY.parent.parent / 'production-commands.json',
-                   ROOT / 'configs/w2a-question-v1.json'}
+                   ROOT / 'configs/w2a-question-v1.json', ROOT / coverage.QUESTION}
         allowed.update(LEGACY.parent / name for name in ('profile.json', 'fingerprints.json'))
         allowed.update(LEGACY.parent / (m + suffix) for m in FIELDS
                        for suffix in ('-evidence.json', '-result.json'))
@@ -405,14 +622,17 @@ def manifest_check(manifest):
             fail('input_changed')
 
 
-def load_diagnosis(path):
-    path = path_check(path, OUTPUT)
-    if path.name != 'diagnosis.json':
-        fail('diagnosis_filename')
-    final_check(path.parent, 'diagnose')
+@consistent_reads
+def load_diagnosis(path, *, require_coverage=False):
+    path = run_file(path, OUTPUT, 'diagnosis.json')
+    terminal = final_check(path.parent, 'diagnose')
     payload = read_bytes(path)
     diagnosis = parse(payload)
     exact(diagnosis, DIAGNOSIS_KEYS)
+    new = diagnosis['question_ref'] == coverage.QUESTION
+    if require_coverage and not new:
+        fail('coverage_decision_required')
+    check_stage_hashes(terminal, path.parent, 'diagnose', new)
     if (diagnosis['schema_version'] != '1.0' or diagnosis['stage'] != 'S2'
             or diagnosis['run_id'] != path.parent.name
             or diagnosis['status'] != 'computed_pending_finalization'
@@ -426,7 +646,10 @@ def load_diagnosis(path):
     exact(audit, ('schema_version', 'references_resolvable', 'profile_identity', 'acceptance_basis', 'source_kind'))
     identity = audit['profile_identity']
     exact(identity, ('profile_ref', 'run_id', 'acceptance_ref'))
-    snapshot = load_accepted_profile(ROOT / identity['profile_ref'], ROOT / identity['acceptance_ref'])
+    if new and (identity['profile_ref'] != relative(LEGACY) or identity['acceptance_ref'] != relative(ACCEPTANCE)):
+        fail('coverage_profile_source')
+    snapshot = load_accepted_profile(ROOT / identity['profile_ref'], ROOT / identity['acceptance_ref'],
+                                     for_coverage=new)
     if (snapshot['profile_identity'] != identity or snapshot['acceptance_basis'] != audit['acceptance_basis']
             or audit['references_resolvable'] is not True or audit['schema_version'] != '1.0'
             or snapshot['source_kind'] != audit['source_kind']):
@@ -435,17 +658,16 @@ def load_diagnosis(path):
     expected_manifest = snapshot['input_manifest']
     if diagnosis['question_ref'] is not None:
         qpath = ROOT / diagnosis['question_ref']
-        if qpath != ROOT / 'configs/w2a-question-v1.json':
-            path_check(qpath, FIXTURE)
-        qpayload = read_bytes(qpath)
-        if digest(qpayload) != diagnosis['question_hash']:
+        if not qpath.is_relative_to(ROOT) or relative(qpath) != diagnosis['question_ref']:
+            fail('question_path_not_allowed')
+        question, qhash = read_question(qpath, allow_fixture=True)
+        if qhash != diagnosis['question_hash']:
             fail('question_changed')
-        question = parse(qpayload)
-        expected_manifest['files'].append({'path': relative(qpath), 'sha256': digest(qpayload)})
+        expected_manifest['files'].append({'path': relative(qpath), 'sha256': qhash})
     if encoded(expected_manifest) != manifest_payload:
         fail('manifest_file_set')
     manifest_check(manifest)
-    recomputed = diagnose(question, snapshot, rules_module.registered_rules())
+    recomputed = diagnose(question, snapshot, question_rules(diagnosis['question_ref']))
     recomputed.update(run_id=diagnosis['run_id'], question_ref=diagnosis['question_ref'],
                       question_hash=diagnosis['question_hash'])
     if encoded(recomputed) != encoded(diagnosis):
@@ -487,14 +709,21 @@ def record_s2_decision(diagnosis, decision, output_dir):
     return receipt
 
 
-def verify_decision(path):
-    path = path_check(path, OUTPUT)
-    if path.name != 'decision.json':
-        fail('decision_filename')
-    final_check(path.parent, 'decide')
+def verify_decision(path, *, require_coverage=False):
+    return verify_decision_chain(path, require_coverage=require_coverage)[0]
+
+
+@consistent_reads
+def verify_decision_chain(path, *, require_coverage=False):
+    path = run_file(path, OUTPUT, 'decision.json')
+    terminal = final_check(path.parent, 'decide')
     receipt = parse(read_bytes(path))
     exact(receipt, RECEIPT_KEYS)
-    diagnosis, payload, manifest = load_diagnosis(ROOT / receipt['diagnosis_ref'])
+    check_stage_hashes(terminal, path.parent, 'decide', receipt['ruleset_id'] == coverage.RULES)
+    if receipt['ruleset_id'] == coverage.RULES:
+        check_choice(path.parent, receipt, ('decision', 'actor', 'confirmed_at'))
+    diagnosis, payload, manifest = load_diagnosis(stored_run(receipt['diagnosis_ref'], OUTPUT, 'diagnosis.json'),
+                                                 require_coverage=require_coverage)
     expected = {'schema_version': '1.0', 'run_id': path.parent.name,
         'diagnosis_run_id': diagnosis['run_id'], 'diagnosis_ref': receipt['diagnosis_ref'],
         'diagnosis_hash': digest(payload), 'dataset_version': diagnosis['dataset_version'],
@@ -509,7 +738,7 @@ def verify_decision(path):
     if encoded(audit) != encoded({'schema_version': '1.0', 'references_resolvable': True,
             'diagnosis_ref': receipt['diagnosis_ref'], 'diagnosis_hash': digest(payload)}):
         fail('decision_reference_binding')
-    return receipt
+    return receipt, diagnosis, payload, manifest
 
 
 def new_run(value):
@@ -593,17 +822,15 @@ def main(argv=None):
             fail('output_exists')
         phase = 'input_validation'
         if args.command == 'diagnose':
-            snapshot = load_accepted_profile(LEGACY, ACCEPTANCE)
             question = None
             qhash, qref = None, None
             if args.question:
-                if args.question != ROOT / 'configs/w2a-question-v1.json':
-                    fail('question_path_not_allowed')
-                payload = read_bytes(args.question)
-                question = parse(payload)
-                qhash, qref = digest(payload), relative(args.question)
+                question, qhash = read_question(args.question)
+                qref = relative(args.question)
+            snapshot = load_accepted_profile(LEGACY, ACCEPTANCE, for_coverage=qref == coverage.QUESTION)
+            if qref:
                 snapshot['input_manifest']['files'].append({'path': qref, 'sha256': qhash})
-            diagnosis = diagnose(question, snapshot, rules_module.registered_rules())
+            diagnosis = diagnose(question, snapshot, question_rules(qref))
             diagnosis.update(run_id=directory.name, question_ref=qref, question_hash=qhash)
             directory = new_run(directory)
             owned = True
@@ -630,13 +857,20 @@ def main(argv=None):
             'scope': 'This Python process audit events only; not system isolation or coordinated tamper defense.',
             'product_model_usage': 'not_applicable', 'duckdb_started': False})
         phase = 'command_evidence'
-        save(directory / 'cli-command.json', {'schema_version': '1.0',
+        choice = {}
+        if args.command == 'decide' and diagnosis['question_ref'] == coverage.QUESTION:
+            choice['decision_spec'] = decision
+        save(directory / 'cli-command.json', {'schema_version': '1.0', **choice,
             'argv': [sys.executable, '-m', 'datainsight.feasibility', *(argv if argv is not None else sys.argv[1:])],
             'status': 'computed_pending_finalization', 'exit_status': None,
             'exit_status_ref': 'final-status.json#exit_status'})
         phase = 'final_status_publication'
+        binding = {}
+        if diagnosis['question_ref'] == coverage.QUESTION:
+            binding['content_hashes'] = stage_hashes(directory, args.command)
         publish(directory, {'schema_version': '1.0', 'run_id': directory.name, 'command': args.command,
-            'status': 'success', 'exit_status': 0, 'completed_at': now(), 'required_evidence_refs': list(REQUIRED)})
+            'status': 'success', 'exit_status': 0, 'completed_at': now(), 'required_evidence_refs': list(REQUIRED),
+            **binding})
     except (ValueError, OSError, KeyError, TypeError, RecursionError) as error:
         reason = str(error) if type(error) is BoundaryError else 'controlled_w2a_operation_failed'
         info = diag_ui.failure(phase, reason, owned, phase=phase, exit_status=2)
@@ -659,6 +893,16 @@ def main(argv=None):
                        eligible_method_ids=diagnosis['eligible_method_ids'])
         if question and question['intent'] == 'strict_funnel':
             summary.update(diag_ui.funnel())
+    if diagnosis['question_ref'] == coverage.QUESTION:
+        accepted = args.decision == 'accept' if args.command == 'decide' else False
+        from . import coverage_registration as registration
+        if registration.local():
+            summary.update(local_registration=registration.identity(), notice=registration.LOCAL_NOTICE)
+        summary.update(human_decision=args.decision if args.command == 'decide' else 'pending',
+                       can_generate_plan=accepted, execution_allowed=False,
+                       message='已接受，可显式选择本次决定生成方案。未授权执行。' if accepted else
+                               '仅明确接受后可生成方案，当前未授权执行。',
+                       record='diagnosis.json' if args.command == 'diagnose' else 'decision.json')
     diag_ui.emit(dict(status='success', exit_status=0, output_dir=str(directory),
                       acceptance_scope='S2_only', final_acceptance='not_performed', **summary))
     return 0

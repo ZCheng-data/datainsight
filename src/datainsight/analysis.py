@@ -1,6 +1,6 @@
-"""W3: one fixed method, explicit preservation receipt and local pending draft."""
+"""W3: fixed counts and a separately gated synthetic coverage adapter."""
 from . import diagnostics as ui
-from . import report_review
+from . import report_review, coverage_method as coverage, coverage_execution as ce, coverage_review as cr
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -108,7 +108,7 @@ def read(path):
     data = path.read_bytes()
     if len(data) > LIMIT:
         fail('document_byte_boundary')
-    return data
+    return f.observed(path, data)
 
 
 def save(path, value):
@@ -174,8 +174,10 @@ def terminal(directory, command):
     return value
 
 
-def load_w3_context(s3_review_ref):
+def load_w3_context(s3_review_ref, *, explicit=False):
     path = f.path_check(Path(s3_review_ref), ROOT)
+    if explicit:
+        return ce.context(sys.modules[__name__], path)
     if path != S3:
         fail('s3_source_not_allowed')
     review = p.verify_review(path)
@@ -213,9 +215,16 @@ def load_w3_context(s3_review_ref):
 def check_context(context):
     if type(context) is not ExecutionContext:
         fail('invalid_execution_context')
-    current = load_w3_context(ROOT / context.bindings['s3_ref'])
+    current = reload_context(context.bindings)
     if payload(current.bindings) != payload(context.bindings):
         fail('context_binding_changed')
+
+
+def reload_context(bindings):
+    path = ROOT / bindings['s3_ref']
+    if bindings['plan']['method_id'] == coverage.METHOD:
+        return load_w3_context(path, explicit=True)
+    return load_w3_context(path)
 
 
 def operation(command, phase, reason='ok'):
@@ -251,6 +260,10 @@ def record_preservation_decision(context, decision, output_dir):
         'confirmed_at': decision.confirmed_at, 'recorded_at': f.now(),
         'recorded_at_source': 'python_datetime_utc', 'scope': 'S3.5_preserve_all_only',
         'strategy_version': STRATEGY_VERSION, 'bindings_hash': f.digest(payload(context.bindings))}
+    if context.bindings['plan'].get('purpose')==ce.reg.PURPOSE:
+        value['purpose'] = ce.reg.PURPOSE
+    elif context.bindings['plan'].get('method_version')=='v2':
+        value['rehearsal'] = ce.reg.NOTICE
     phase = 'write'
     try:
         hashes = {'bindings.json': save(directory / 'bindings.json', context.bindings),
@@ -264,22 +277,34 @@ def record_preservation_decision(context, decision, output_dir):
     return StrategyReceipt(value)
 
 
+@f.consistent_reads
 def load_strategy(path):
     path = f.path_check(Path(path), OUTPUT)
     if path.name != 'strategy.json' or path.parent.parent != OUTPUT:
         fail('strategy_source_not_allowed')
     terminal(path.parent, 'strategy')
     value = f.parse(read(path))
-    check_receipt(value, path.parent.name)
     bindings = f.parse(read(path.parent / 'bindings.json'))
-    context = load_w3_context(ROOT / bindings['s3_ref'])
+    v2 = bindings['plan'].get('method_version')=='v2'
+    local = v2 and ce.reg.local()
+    if v2 and (local != ('purpose' in value) or local == ('rehearsal' in value)):
+        fail('coverage_purpose_mismatch')
+    check_receipt(value, path.parent.name, rehearsal=v2 and not local, local=local)
+    if v2 and not local and not ce.reg.active():
+        fail('registration_mismatch')
+    context = reload_context(bindings)
     if payload(bindings) != payload(context.bindings) or value['bindings_hash'] != f.digest(payload(bindings)):
         fail('strategy_binding_changed')
     return context, StrategyReceipt(value)
 
 
-def check_receipt(value, run_id):
-    f.exact(value, ('schema_version', 'run_id', 'decision', 'actor', 'confirmation_basis', 'confirmed_at',
+def check_receipt(value, run_id, *, rehearsal=False, local=False):
+    marker = ('purpose',) if local else ('rehearsal',) if rehearsal else ()
+    if local and value.get('purpose')!=ce.reg.PURPOSE:
+        fail('coverage_purpose_mismatch')
+    if rehearsal and value.get('rehearsal') != ce.reg.NOTICE:
+        fail('registration_mismatch')
+    f.exact(value, (*marker, 'schema_version', 'run_id', 'decision', 'actor', 'confirmation_basis', 'confirmed_at',
         'recorded_at', 'recorded_at_source', 'scope', 'strategy_version', 'bindings_hash'))
     if value['decision'] != 'preserve_all':
         fail('preservation_not_approved')
@@ -405,16 +430,27 @@ def _worker(send, strategy_ref, bindings_hash, strategy_hash, seconds):
                 f.digest(payload(strategy.value)) != strategy_hash):
             fail('worker_consumed_binding_changed')
         remaining(end)
+        new = context.bindings['plan']['method_id'] == coverage.METHOD
+        if new:
+            ce.authorize(sys.modules[__name__], context.bindings, strategy.value)
         before = fingerprint(SOURCE, end)
         if before['sha256'] != context.bindings['dataset_version']:
             send.send_bytes(payload({'status': 'failed', 'reason_code': 'worker_source_version_changed',
                                      'observed_sha256': before['sha256']}))
             return
-        value = calculate(context.bindings, strategy.value, str(SOURCE))
+        if new:
+            value = ce.calculate(sys.modules[__name__], context.bindings, strategy.value)
+        else:
+            value = calculate(context.bindings, strategy.value, str(SOURCE))
         remaining(end)
         send.send_bytes(payload(value))
     except BaseException as error:
-        send.send_bytes(payload({'status': 'failed', 'reason_code': safe_reason(error)}))
+        failure = {'status': 'failed', 'reason_code': safe_reason(error)}
+        if failure['reason_code'] == 'coverage_profile_encoding':
+            name = error.details.get('object')
+            if name in f.RECONSTRUCTED:
+                failure['object'] = name
+        send.send_bytes(payload(failure))
     finally:
         send.close()
 
@@ -456,10 +492,14 @@ def supervised(context, strategy, end):
                     fail('worker_computation_failed')
                 fail('worker_source_version_changed', expected=expected, actual=actual,
                      impact='固定查询尚未开始，本次无计算结果或报告')
-            allowed = {'worker_consumed_binding_changed',
+            allowed = {'worker_consumed_binding_changed', 'coverage_source_path', 'coverage_parameters',
+                       'registration_basis_mismatch', 'coverage_profile_encoding', 'verification_input_changed',
+                       'coverage_source_id', 'coverage_not_authorized', 'registration_mismatch',
                        'execution_deadline', 'resource_configuration_mismatch',
                        'worker_strategy_invalid', 'worker_source_invalid', 'worker_binding_changed'}
             reason = value.get('reason_code')
+            if reason == 'coverage_profile_encoding' and value.get('object') in f.RECONSTRUCTED:
+                fail(reason, object=value['object'])
             fail(reason if reason in allowed else 'worker_computation_failed')
         QUERY_COUNT = value['query_count']
         value['worker'] = {'exitcode': process.exitcode, 'reaped': True, 'terminated': terminated}
@@ -623,6 +663,9 @@ def execute_verified_plan(strategy_ref, output_dir):
     step = 'strategy'
     try:
         context, strategy = load_strategy(strategy_ref)
+        new = context.bindings['plan']['method_id'] == coverage.METHOD
+        if new:
+            ce.authorize(sys.modules[__name__], context.bindings, strategy.value)
         remaining(end)
         step = 'source'
         source_check(SOURCE)
@@ -638,6 +681,8 @@ def execute_verified_plan(strategy_ref, output_dir):
             fail('source_version_changed', expected=context.bindings['dataset_version'], actual=before['sha256'])
         phase = 'compute'
         computation = supervised(context, strategy, end)
+        if new and context.bindings['plan']['method_version']=='v2':
+            ce.authorize(sys.modules[__name__], context.bindings, strategy.value)
         phase = 'source'
         after = fingerprint(SOURCE, end)
         remaining(end)
@@ -645,10 +690,13 @@ def execute_verified_plan(strategy_ref, output_dir):
         remaining(end)
         latest_context, latest_strategy = load_strategy(strategy_ref)
         remaining(end)
+        if payload(latest_context.bindings) != payload(context.bindings):
+            fail('context_binding_changed')
         if payload(latest_strategy.value) != payload(strategy.value):
             fail('strategy_changed_during_execution')
         phase = 'reconcile'
-        comparison = reconcile(context.bindings, computation, before, after)
+        comparison = (ce.reconcile(sys.modules[__name__], context.bindings, computation, before, after)
+                      if new else reconcile(context.bindings, computation, before, after))
         result = computation['result']
         phase = 'write'
         remaining(end)
@@ -657,14 +705,15 @@ def execute_verified_plan(strategy_ref, output_dir):
         hashes['result.json'] = save(directory / 'result.json', result)
         remaining(end)
         evidence = CalculationEvidence({**computation, 'reconciliation': comparison, 'before': before, 'after': after,
-            'report_format': report_review.FORMAT, 'strategy_receipt': strategy.value,
+            'report_format': cr.format_for(context.bindings) if new else report_review.FORMAT, 'strategy_receipt': strategy.value,
             'plan_hash': f.digest(payload(context.bindings['plan'])),
             'bindings_hash': f.digest(payload(context.bindings)), 'strategy_hash': f.digest(payload(strategy.value)),
             'strategy_ref': f.relative(Path(strategy_ref)), 'read_contract_hash': context.bindings['read_contract_hash'],
             'result_hash': hashes['result.json'], 'output_dir': str(directory),
-            'claims': claims_for(result).values, 'deadline_seconds': DEADLINE})
+            'claims': cr.claims(result) if new else claims_for(result).values, 'deadline_seconds': DEADLINE})
         phase = 'validate'
-        validation = validate_s5(context, strategy, evidence)
+        validation = (ce.validate(sys.modules[__name__], directory, context.bindings, evidence.value, result)
+                      if new else validate_s5(context, strategy, evidence))
         remaining(end)
         evidence.value['validation'] = validation.value
         phase = 'write'
@@ -676,11 +725,13 @@ def execute_verified_plan(strategy_ref, output_dir):
         if any(v['state'] != 'pass' for v in validation.value.values()):
             fail('s5_failed')
         phase = 'report'
-        report = render_report(claims_for(result), evidence)
+        def draft():
+            return cr.render(directory, evidence.value) if new else render_report(claims_for(result), evidence)
+        report = draft()
         remaining(end)
         hashes['report.md'] = save(directory / 'report.md', report)
         remaining(end)
-        if read(directory / 'report.md') != render_report(claims_for(result), evidence):
+        if read(directory / 'report.md') != draft():
             fail('report_changed')
         remaining(end)
         phase = 'write'
@@ -729,7 +780,8 @@ def record_failure(directory, command, phase, error):
 def main(argv=None):
     parser = ui.Parser()
     sub = parser.add_subparsers(dest='command', required=True)
-    strategy = sub.add_parser('strategy')
+    strategy = sub.add_parser('strategy', allow_abbrev=False)
+    strategy.add_argument('--s3-review')
     strategy.add_argument('--decision', choices=('preserve_all', 'reject', 'cancel'), required=True)
     strategy.add_argument('--actor', required=True)
     strategy.add_argument('--confirmed-at', required=True)
@@ -739,20 +791,30 @@ def main(argv=None):
     execute.add_argument('--output-dir', required=True)
     verify = sub.add_parser('verify-report', allow_abbrev=False)
     verify.add_argument('--run-dir', required=True)
-    verify.add_argument('--bucket', choices=BUCKETS, required=True)
+    selector = verify.add_mutually_exclusive_group(required=True)
+    selector.add_argument('--bucket', choices=BUCKETS)
+    selector.add_argument('--metric', choices=tuple(coverage.definition()['outputs']))
     # Invalid choices reach the subparser, unknown options reach the parent.
     argv = sys.argv[1:] if argv is None else list(argv)
     parser.review_request = verify.review_request = argv[:1] == ['verify-report']
+    if parser.review_request and any(sum(arg.split('=', 1)[0] == key for arg in argv) > 1
+                                     for key in ('--run-dir', '--bucket', '--metric')):
+        parser.error('duplicate')
     args = parser.parse_args(argv)
     if args.command == 'verify-report':
-        return report_review.verify(sys.modules[__name__], args.run_dir, args.bucket)
+        return report_review.verify(sys.modules[__name__], args.run_dir, args.bucket, args.metric)
     try:
         if args.command == 'strategy':
-            record_preservation_decision(load_w3_context(S3),
+            context = load_w3_context(S3) if args.s3_review is None else load_w3_context(args.s3_review, explicit=True)
+            record_preservation_decision(context,
                 StrategySpec(args.decision, args.actor, args.confirmed_at), Path(args.output_dir))
         else:
             execute_verified_plan(Path(args.strategy), Path(args.output_dir))
-        ui.emit(dict(phase=args.command, status='success', reason_code='ok', human_review_state='pending',
+        extra = {}
+        if args.command=='strategy' and context.bindings['plan'].get('purpose')==ce.reg.PURPOSE:
+            extra.update(purpose=ce.reg.PURPOSE, decision=args.decision, execution_allowed=False,
+                         message=ce.reg.LOCAL_NOTICE)
+        ui.emit(dict(phase=args.command, status='success', reason_code='ok', human_review_state='pending', **extra,
                      record='final-status.json'))
         return 0
     except (Exception, KeyboardInterrupt) as error:
