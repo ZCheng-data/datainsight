@@ -2,7 +2,71 @@
 
 从[合成案例](counts.md)可以直接复算记录数和标识交集。已有执行包可在原位置只读核查。遇到拒绝或残留文件时参见[异常排查](failure.md)。
 
-## 先运行公开合成验证
+## 从 A1 到第一份计数草稿
+
+使用 Windows PowerShell、已有 Python 3.12.9 和 DuckDB 1.4.1，保持断言开启。每条命令单独执行，退出非零时先读[停止提示](failure.md)。计数按单线程、256 MiB 引擎限制、180 秒监督预算运行。
+
+在完整、干净的公开副本根启动。若虚拟环境与临时目录位于另一环境根，将第二行换成 `$envRoot = (Resolve-Path '已有环境根').Path`，使用实际路径。临时目录须已存在。下文只用本副本的代码。保持同一目录，勿移动执行包。
+
+```powershell
+$codeRoot = (Get-Location).Path
+$envRoot = $codeRoot
+$python = Join-Path $envRoot '.venv/Scripts/python.exe'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $envRoot '.cache/tmp'
+$env:PYTHONPATH = "$codeRoot\src"
+$start = & $python -B -m datainsight.session new A1 count | ConvertFrom-Json
+$id = $start.ref
+$id
+```
+
+保存显示的 32 位引用。换一个 PowerShell 窗口时，在原副本根重做前六行环境设置，用 `$id = Read-Host '分析引用'` 输入保存值，然后用下面的 `status` 找到 `next`。只继续待办步骤。状态查询不读当前 CSV，不能证明来源仍相同。A2 和 X 须分别新建并保存各自引用。
+
+四次交互都会先展示本次依据。检查来源和上一阶段，按下表在 `模拟决定` 提示输入选择，再在 `模拟操作者` 与 `模拟确认时刻` 提示分别输入两项，每项回车。示例为模拟数据。想暂停时在选择处输入 `cancel`。
+
+|命令|核对什么|选择|操作者|带时区的时间|
+|---|---|---|---|---|
+|recognize|画像中有 10 行，buy 为 2|recognize|sim-reader|2026-01-01T10:00:00+08:00|
+|s2|诊断支持本问题，存在可选方法|accept|sim-reader|2026-01-01T10:01:00+08:00|
+|s3|方案号、版本、定义摘要及原始记录口径|approve_definition|sim-reader|2026-01-01T10:02:00+08:00|
+|strategy|全量保留，重复行也计数|preserve_all|sim-reader|2026-01-01T10:03:00+08:00|
+
+```powershell
+& $python -B -m datainsight.session profile $id
+& $python -B -m datainsight.session recognize $id
+& $python -B -m datainsight.session diagnose $id
+& $python -B -m datainsight.session s2 $id
+& $python -B -m datainsight.session status $id
+& $python -B -m datainsight.session plans $id
+& $python -B -m datainsight.session s3 $id
+& $python -B -m datainsight.session strategy $id
+```
+
+中途查询应显示 `next=plans`。保留后只有显示 `next=execute` 才继续。四次决定不代替执行许可。显式发起一次后，先查状态；若已有成功记录，直接核查。
+
+```powershell
+& $python -B -m datainsight.session execute $id
+& $python -B -m datainsight.session status $id
+$buy = & $python -B -m datainsight.session review $id buy | ConvertFrom-Json
+$buy
+& $python -B -m datainsight.session review $id pv
+$dir = $buy.directory
+& $python -B -m datainsight.session verify-report $dir buy
+Get-Content -LiteralPath (Join-Path $dir 'report.md') -Encoding UTF8
+```
+
+`review` 沿分析引用查包。`verify-report` 使用同一原始执行目录的绝对路径和组名，可在上游不可用时独立核查原位完整包。保存 `directory` 与 `run_id`。核对 `analysis`、`claim_ref`、`value` 和 `reconciliation`，见[逐行复算](counts.md)。`reviewable=true` 表示技术上可交人工复核，`human_review_state` 和 S6 仍为 `pending`。
+
+如需运行会话回归，另开干净副本，先执行环境设置六行，再执行下列命令。它在 `outputs/session-check` 下建立独立副本，含刻意损坏的反例，已有目录时拒绝覆盖。
+
+```powershell
+$env:PYTHONPATH = "$codeRoot\src;$codeRoot\tests"
+& $python -B -m test_session
+```
+
+## 单独运行覆盖合成演练
+
+以下 `coverage-demo` 使用自建的合成材料和演练策略。它与 `session` 的固定问题 `coverage` 分开，后者即使完成选择也须等待正式单次授权。旧 `analysis verify-report` 使用 `--run-dir` 和 `--metric` 或 `--bucket`，仅用于相应旧格式原包。
 
 在 Windows 上准备 Python 3.12.9 和 DuckDB 1.4.1。验证只使用新建的合成材料，包含实际子进程、一次定向超时和预期失败的测试。正常合成计算采用单线程、256 MiB 引擎限制和 180 秒监督预算。不要关闭 Python 断言。
 
@@ -40,7 +104,9 @@ try {
 
 也可直接阅读隔离副本 `registration/cli` 中的 `ca_both.json`、`ca_buy_rate.json`、`cb_both.json` 和 `cb_buy_rate.json`。其中 `stdout` 是核查返回的 JSON 字符串。先比对运行标识和 `metric_hash`，再沿 `claim_ref`、`query` 和 `checks` 复核结论。
 
-## 本地运行条件
+## 旧入口的本地运行条件
+
+下文为旧画像、诊断、决策、执行和旧包核查说明。需要外部来源和历史认可材料的步骤无法只凭公开文件重建。请勿将会话引用传给旧入口。
 
 - **环境**　Windows，本地可导入 `datainsight`。计算进程检查 Python 3.12.9 和 DuckDB 1.4.1。
 - **计数执行**　普通环境生成计数报告需要读取指定位置的 `UserBehavior.csv` 及上游证据，并能在运行根目录下创建新的直接子目录。只读核查仅需读取执行包。

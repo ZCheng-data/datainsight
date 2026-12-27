@@ -1,0 +1,47 @@
+{
+  "format": "synthetic-count-permit-v1",
+  "selection": "synthetic-count-selection-v2",
+  "operation": "execute_fixed_counts",
+  "question": "configs/w2a-question-v1.json",
+  "method": "M-BEHAVIOUR-RECORDS",
+  "version": "v1",
+  "strategy": "preserve_all",
+  "sources": [
+    {
+      "id": "A1",
+      "path": "synthetic/A1.csv",
+      "contract": "1.0",
+      "purpose": "synthetic_only",
+      "operations": [
+        "profile",
+        "selection"
+      ],
+      "bytes": 150,
+      "sha256": "347ef9ac2fabea268e23b7003b48aa79da09f7e19893fae85c3f9cf4c8236bed"
+    },
+    {
+      "id": "A2",
+      "path": "synthetic/A2.csv",
+      "contract": "1.0",
+      "purpose": "synthetic_only",
+      "operations": [
+        "profile",
+        "selection"
+      ],
+      "bytes": 148,
+      "sha256": "23d5ad5e7dd5c3a5524562723d2c271a6223e6506eef3dcac2d46dced8315f12"
+    },
+    {
+      "id": "X",
+      "path": "synthetic/X.csv",
+      "contract": "1.0",
+      "purpose": "synthetic_only",
+      "operations": [
+        "profile",
+        "selection"
+      ],
+      "bytes": 37,
+      "sha256": "d3f45c10bca4b603e91339dd2a3545bd76a94d637756f08223b7368d0feeaedb"
+    }
+  ]
+}

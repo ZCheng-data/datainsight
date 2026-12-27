@@ -1,5 +1,21 @@
 # 异常排查：从终端诊断确认停止位置
 
+## 合成会话先查哪一步
+
+按[指南](guide.md)保存分析引用。`session status` 返回待办、决定和已有尝试。执行错误先看 `reason` 与 `impact`，若为 `run_failed` 再看 `failure.reason`。不要把能打开的草稿当作成功终态。
+
+|可见提示|下一步|
+|---|---|
+|`cancelled`、`wrong_stage`|本次未提交。按引用查 `next`，从待办继续。若已明确拒绝且显示 `stopped`，保留记录，另建分析。|
+|`count_not_authorized`、`count_permission_changed`、`coverage_run_not_authorized`|停止执行，等待对应许可。不得自行改配置或借用演练许可。|
+|`source_version_changed`、`worker_source_version_changed`、`source_changed_during_execution`|原决定仅适用于旧字节。保留现场，用获准的新版本另建分析并重新完成四次决定。|
+|`already_completed`、`navigation_interrupted`|先用 `status` 找成功记录，再按引用 `review`。不要重复执行。|
+|`wrong_target`、`not_checked`|核对参数。只用原执行目录和合法组名，策略目录不能代替执行包。|
+|`basis_changed`、`run_navigation_conflict` 或上游不可核实|停止推进，保存原件。若持有原始完整执行包及其绝对路径，可在可信程序中按原目录 `verify-report` 独立核查。|
+|`unverified`、`missing_terminal`、正文损坏或清单不符|保留现场，不能送审。不要自行补终态、改清单或自动重算。只有核实故障、版本与决定仍有效，且状态明确允许时，才可显式发起新尝试。|
+
+## 旧 analysis 入口
+
 分析命令 `execute` 的退出码区分参数解析、运行失败与执行成功。以下三种情况均在合成环境中通过命令行入口核对。
 
 |退出码|输出流与含义|本次正式终态|
